@@ -243,3 +243,17 @@ func TestUnknownSubcommandIsRejected(t *testing.T) {
 		t.Errorf("stdout = %q, want empty", out.String())
 	}
 }
+
+func TestServeHelpGoesToInjectedWriter(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := dispatch(context.Background(), []string{"serve", "-h"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 for serve -h", code)
+	}
+	if !strings.Contains(out.String(), "Usage") {
+		t.Errorf("serve -h usage did not reach the injected stdout writer: %q", out.String())
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("stderr = %q, want empty", errOut.String())
+	}
+}

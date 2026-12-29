@@ -46,7 +46,7 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if len(args) > 0 {
 		switch args[0] {
 		case "serve":
-			return runServe(ctx, args[1:], stderr)
+			return runServe(ctx, args[1:], stdout, stderr)
 		case "check-config":
 			return runCheckConfig(args[1:], stdout, stderr)
 		case "version":
@@ -61,7 +61,7 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			return 1
 		}
 	}
-	return runServe(ctx, args, stderr)
+	return runServe(ctx, args, stdout, stderr)
 }
 
 // printUsage writes a short usage summary.
@@ -133,11 +133,11 @@ func loadValidatedConfig(args []string) (*config.Config, error) {
 // readiness turning true right after it is up, then the API server. On an
 // interruption signal readiness turns false at once, the API server shuts
 // down within shutdown_timeout, and telemetry stops last.
-func runServe(ctx context.Context, args []string, stderr io.Writer) int {
+func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	cfg, err := loadValidatedConfig(args)
 	if err != nil {
 		if isHelpRequest(err) {
-			printUsage(os.Stdout)
+			printUsage(stdout)
 			return 0
 		}
 		_, _ = fmt.Fprintf(stderr, "amrelay serve: %v\n", err)
