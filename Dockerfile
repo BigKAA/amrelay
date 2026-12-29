@@ -27,7 +27,9 @@ FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /out/amrelay /amrelay
 
-USER nonroot
+# Explicit numeric uid/gid of the distroless "nonroot" user; numeric ids do
+# not depend on passwd name resolution (and keep hadolint DL3066 quiet).
+USER 65532:65532
 
 EXPOSE 8080 8081
 
