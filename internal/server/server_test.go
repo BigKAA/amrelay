@@ -3,14 +3,14 @@
 package server
 
 import (
-	"log/slog"
-
 	"context"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -157,24 +157,64 @@ func TestAPIShutdownDoesNotAffectTelemetry(t *testing.T) {
 	}
 }
 
-func TestServersListenOnDifferentPorts(t *testing.T) {
+// TestServersBindDistinctEndpoints proves the two servers own separate
+// listeners: different ports, telemetry routes only on the telemetry port,
+// API port only serving the (still empty) API mux. Both servers are shut
+// down before the test ends.
+func TestServersBindDistinctEndpoints(t *testing.T) {
 	tel := newTelemetry(t, TelemetryOptions{Listen: "127.0.0.1:0", Ready: func() bool { return true }})
+	tel.Start()
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
 	api := newAPI(t, APIOptions{Listen: "127.0.0.1:0"})
+	api.Start()
+	t.Cleanup(func() { _ = api.Shutdown(context.Background()) })
+
 	telPort := tel.Addr().(*net.TCPAddr).Port
 	apiPort := api.Addr().(*net.TCPAddr).Port
 	if telPort == apiPort {
 		t.Fatalf("both servers bound to the same port %d", telPort)
 	}
+
+	telBase := "http://127.0.0.1:" + strconv.Itoa(telPort)
+	apiBase := "http://127.0.0.1:" + strconv.Itoa(apiPort)
+
+	if code, _ := get(t, plainClient(), telBase+"/healthz"); code != http.StatusOK {
+		t.Errorf("telemetry /healthz = %d, want 200", code)
+	}
+	if code, _ := get(t, plainClient(), apiBase+"/"); code != http.StatusNotFound {
+		t.Errorf("api / = %d, want 404 from the empty mux", code)
+	}
+	// The route sets must not leak across listeners.
+	if code, _ := get(t, plainClient(), apiBase+"/healthz"); code != http.StatusNotFound {
+		t.Errorf("api /healthz = %d, want 404 (telemetry routes must stay off the API port)", code)
+	}
+	if code, _ := get(t, plainClient(), telBase+"/metrics"); code != http.StatusOK {
+		t.Errorf("telemetry /metrics = %d, want 200", code)
+	}
 }
 
-func TestReadHeaderTimeoutIsSet(t *testing.T) {
+// TestServerTimeoutsAreConfigured asserts the timeouts decided at
+// construction. A behavioral slowloris test would need multi-second waits,
+// so the values are asserted directly; the error path of the server is
+// covered by TestServerErrorsGoThroughSlog.
+func TestServerTimeoutsAreConfigured(t *testing.T) {
 	tel := newTelemetry(t, TelemetryOptions{Listen: "127.0.0.1:0", Ready: func() bool { return true }})
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
 	api := newAPI(t, APIOptions{Listen: "127.0.0.1:0"})
-	if tel.server.ReadHeaderTimeout <= 0 {
-		t.Error("telemetry server has no ReadHeaderTimeout")
-	}
-	if api.server.ReadHeaderTimeout <= 0 {
-		t.Error("API server has no ReadHeaderTimeout")
+	t.Cleanup(func() { _ = api.Shutdown(context.Background()) })
+
+	servers := map[string]*http.Server{"telemetry": tel.server, "api": api.server}
+	for name, s := range servers {
+		if s.ReadHeaderTimeout != 5*time.Second {
+			t.Errorf("%s ReadHeaderTimeout = %v, want 5s", name, s.ReadHeaderTimeout)
+		}
+		if s.IdleTimeout != 120*time.Second {
+			t.Errorf("%s IdleTimeout = %v, want 120s", name, s.IdleTimeout)
+		}
+		// Deliberately unset until the phase that adds real routes.
+		if s.ReadTimeout != 0 || s.WriteTimeout != 0 {
+			t.Errorf("%s ReadTimeout/WriteTimeout = %v/%v, want unset for now", name, s.ReadTimeout, s.WriteTimeout)
+		}
 	}
 }
 
@@ -333,22 +373,13 @@ func TestServerErrorsGoThroughSlog(t *testing.T) {
 
 func TestServerErrorLogDefaultsToSlogDefault(t *testing.T) {
 	tel := newTelemetry(t, TelemetryOptions{Listen: "127.0.0.1:0", Ready: func() bool { return true }})
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
 	api := newAPI(t, APIOptions{Listen: "127.0.0.1:0"})
+	t.Cleanup(func() { _ = api.Shutdown(context.Background()) })
 	if tel.server.ErrorLog == nil {
 		t.Error("telemetry server has no ErrorLog; errors would go to the raw standard log")
 	}
 	if api.server.ErrorLog == nil {
 		t.Error("api server has no ErrorLog; errors would go to the raw standard log")
-	}
-}
-
-func TestIdleTimeoutIsSet(t *testing.T) {
-	tel := newTelemetry(t, TelemetryOptions{Listen: "127.0.0.1:0", Ready: func() bool { return true }})
-	api := newAPI(t, APIOptions{Listen: "127.0.0.1:0"})
-	if tel.server.IdleTimeout != 120*time.Second {
-		t.Errorf("telemetry IdleTimeout = %v, want 120s", tel.server.IdleTimeout)
-	}
-	if api.server.IdleTimeout != 120*time.Second {
-		t.Errorf("api IdleTimeout = %v, want 120s", api.server.IdleTimeout)
 	}
 }
