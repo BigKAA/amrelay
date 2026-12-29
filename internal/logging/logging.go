@@ -7,6 +7,7 @@ package logging
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -120,28 +121,38 @@ func (h *redactHandler) redact(s string) string {
 	return s
 }
 
-// redactAttr redacts string values, group members and error strings; other
-// kinds pass through unchanged.
+// redactAttr redacts string values, group members, error strings and the
+// textual form of arbitrary values; clean non-string values keep their type.
+// LogValuer values are resolved first: their produced string would otherwise
+// be formatted by the handler without redaction.
 func (h *redactHandler) redactAttr(a slog.Attr) slog.Attr {
-	switch a.Value.Kind() {
+	value := a.Value.Resolve()
+	switch value.Kind() {
 	case slog.KindString:
-		return slog.String(a.Key, h.redact(a.Value.String()))
+		return slog.String(a.Key, h.redact(value.String()))
 	case slog.KindGroup:
-		members := a.Value.Group()
+		members := value.Group()
 		redacted := make([]slog.Attr, len(members))
 		for i, m := range members {
 			redacted[i] = h.redactAttr(m)
 		}
 		return slog.Attr{Key: a.Key, Value: slog.GroupValue(redacted...)}
 	case slog.KindAny:
-		switch v := a.Value.Any().(type) {
+		switch v := value.Any().(type) {
 		case string:
 			return slog.String(a.Key, h.redact(v))
 		case error:
 			return slog.String(a.Key, h.redact(v.Error()))
+		default:
+			// Handlers render arbitrary values through fmt; redact that
+			// textual form. Untouched values keep their original type.
+			s := fmt.Sprint(v)
+			if redacted := h.redact(s); redacted != s {
+				return slog.String(a.Key, redacted)
+			}
 		}
 	}
-	return a
+	return slog.Attr{Key: a.Key, Value: value}
 }
 
 // parseLevel maps a configured level name to slog.Level, defaulting to info.

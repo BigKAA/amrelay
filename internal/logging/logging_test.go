@@ -210,3 +210,48 @@ func TestNewReturnsWorkingLogger(t *testing.T) {
 		}
 	}
 }
+
+// A LogValuer resolves lazily at serialization time; redaction must resolve
+// the value first, otherwise the produced string bypasses the replacement.
+// The secret contains a quote on purpose: the escaped form would also slip
+// past the byte-level output filter, so only pre-serialization redaction
+// catches it.
+type secretLogValuer struct{ v string }
+
+func (s secretLogValuer) LogValue() slog.Value { return slog.StringValue(s.v) }
+
+func TestLogValuerValuesAreRedacted(t *testing.T) {
+	var buf bytes.Buffer
+	logger := newWithWriter(&buf, "info", "json", []string{`lazy"secret`})
+	logger.Info("lazy", "token", secretLogValuer{v: `lazy"secret`})
+
+	out := buf.String()
+	if strings.Contains(out, `lazy"secret`) || strings.Contains(out, `lazy\"secret`) {
+		t.Fatalf("LogValuer value leaked:\n%s", out)
+	}
+	if !strings.Contains(out, `"token":"***"`) {
+		t.Fatalf("resolved LogValuer is not redacted:\n%s", out)
+	}
+}
+
+// Arbitrary Any values are formatted by the handlers through fmt; if their
+// textual form carries a secret, the attribute must be replaced by the
+// redacted string. Untouched values keep their original type.
+type configSummary struct{ Token string }
+
+func TestArbitraryAnyValuesAreRedacted(t *testing.T) {
+	var buf bytes.Buffer
+	logger := newWithWriter(&buf, "info", "json", []string{"struct-secret"})
+	logger.Info("snapshot", "config", configSummary{Token: "struct-secret"}, "attempts", 3)
+
+	out := buf.String()
+	if strings.Contains(out, "struct-secret") {
+		t.Fatalf("arbitrary value leaked its secret:\n%s", out)
+	}
+	if !strings.Contains(out, `"config":"{***}"`) {
+		t.Fatalf("arbitrary value is not redacted in its fmt form:\n%s", out)
+	}
+	if !strings.Contains(out, `"attempts":3`) {
+		t.Fatalf("a clean non-string value must keep its type:\n%s", out)
+	}
+}
