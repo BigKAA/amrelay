@@ -18,7 +18,7 @@ main                              <- the main branch, always deployable
 
 - **`main`** is the only permanent branch. It is always stable and deployable.
 - **Feature branches** are short-lived branches from `main`, merged back into `main`.
-- **Releases** are git tags `vX.Y.Z` on `main`. CI builds the Docker image and creates a GitHub Release.
+- **Releases** are git tags `vX.Y.Z` on `main`. Publishing is manual for now (see section 5): CI builds and tests but does not publish.
 
 ## Workflow
 
@@ -68,7 +68,10 @@ git checkout -b <type>/<short-description>
 - `docs` - documentation
 - `style` - formatting
 - `refactor` - refactoring
+- `perf` - performance improvement
 - `test` - tests
+- `build` - build system or dependencies
+- `ci` - CI configuration
 - `chore` - maintenance
 
 **Examples:**
@@ -100,9 +103,15 @@ git branch -d <branch-name>
 git push origin --delete <branch-name>
 ```
 
-### 5. Releasing - creating a tag
+### 5. Releasing - manual process (no automation yet)
 
-When enough functionality is collected for a release:
+There is no tag-triggered release workflow in this repository: CI only lints,
+tests and builds the image, it never publishes anything. Releases are done by
+hand until automation is added:
+
+1. Prepare the `CHANGELOG.md` section for the new version first
+   (Keep a Changelog format)
+2. Tag `main` with an annotated SemVer tag and push the tag:
 
 ```bash
 git checkout main
@@ -111,12 +120,22 @@ git tag -a vX.Y.Z -m "Release vX.Y.Z"
 git push origin vX.Y.Z
 ```
 
-A release build then:
+3. Build and publish the multi-arch image (`linux/amd64`, `linux/arm64`).
+   It goes **only** to Yandex Container Registry
+   (`cr.cloud.yandex.net/crpklna5l8v5m7c0ipst/amrelay:vX.Y.Z`); Docker
+   authentication is provided by the Yandex Cloud `yc` credential helper:
 
-1. Builds the multi-arch image (`linux/amd64`, `linux/arm64`) with buildx
-2. Pushes the image **only** to Yandex Container Registry:
-   `cr.cloud.yandex.net/crpklna5l8v5m7c0ipst/amrelay:vX.Y.Z`
-3. Creates a GitHub Release with release notes (Keep a Changelog format)
+```bash
+make docker VERSION=vX.Y.Z PUSH=1
+```
+
+4. Verify that the published manifest has exactly two platforms,
+   `linux/amd64` and `linux/arm64`
+5. Create the GitHub Release with the changelog notes:
+
+```bash
+gh release create vX.Y.Z --title "vX.Y.Z" --notes "<changelog section for vX.Y.Z>"
+```
 
 ### 6. Supporting an old version (if needed)
 
@@ -129,9 +148,11 @@ git checkout -b release/v0.1 v0.1.0
 # Cherry-pick the needed fixes
 git cherry-pick <commit-hash>
 
-# Release the patch
+# Tag the patch release
 git tag -a v0.1.1 -m "Release v0.1.1"
 git push origin v0.1.1
+
+# Publish the image and the GitHub Release as described in section 5
 ```
 
 ## Important Rules

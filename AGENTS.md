@@ -58,7 +58,7 @@ make help           # list targets
 
 - Branches grow from `main`: `feature/`, `bugfix/`, `docs/`, `refactor/`, `test/`, `hotfix/`
 - Commit message format (Conventional Commits): `<type>(<scope>): <subject>`
-- Types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`
+- Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`
 - Atomic commits: one logical change per commit, every commit buildable and passing tests on its own
 - Small fixes (typos, minor tweaks) can be committed directly to `main`
 
