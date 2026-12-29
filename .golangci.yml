@@ -23,9 +23,8 @@ formatters:
     - goimports
   settings:
     goimports:
-      local-prefixes: github.com/BigKAA/amrelay
+      local-prefixes: ["github.com/BigKAA/amrelay"]
 
 issues:
-  exclude-use-default: false
   max-issues-per-linter: 0
   max-same-issues: 0

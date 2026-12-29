@@ -89,7 +89,7 @@ lint:
 		-w /workspace \
 		-e GOFLAGS=-buildvcs=false \
 		$(LINT_IMAGE) \
-		golangci-lint run ./...
+		sh -c 'golangci-lint config verify && golangci-lint run ./...'
 
 ## fmt: format code with goimports and gofmt
 # goimports is pinned to the newest version that builds with GO_IMAGE (golang 1.25);
