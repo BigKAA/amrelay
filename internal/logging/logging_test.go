@@ -1,9 +1,10 @@
-// Tests for the structured logger and its secret redaction writer.
+// Tests for the structured logger and its secret redaction.
 package logging
 
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"strings"
 	"testing"
 )
@@ -74,6 +75,94 @@ func TestSecretRedactionInTextFormat(t *testing.T) {
 	}
 }
 
+// A secret containing characters that JSON escapes (quotes, backslashes)
+// must still be redacted: redaction happens on the values before the
+// handler serializes them, not on the finished line.
+func TestSecretWithQuotesAndBackslash(t *testing.T) {
+	secret := `p@ss"word\path`
+	var buf bytes.Buffer
+	logger := newWithWriter(&buf, "info", "json", []string{secret})
+	logger.Info("auth attempt", "key", secret)
+
+	out := buf.String()
+	if strings.Contains(out, secret) {
+		t.Fatalf("log output leaked the secret with quotes:\n%s", out)
+	}
+	if strings.Contains(out, `p@ss\"word`) {
+		t.Fatalf("log output leaked the escaped form of the secret:\n%s", out)
+	}
+	var record map[string]any
+	if err := json.Unmarshal([]byte(out), &record); err != nil {
+		t.Fatalf("output is not valid JSON after redaction: %v; output:\n%s", err, out)
+	}
+	if record["key"] != "***" {
+		t.Fatalf("key attribute = %v, want ***", record["key"])
+	}
+}
+
+func TestSecretWithQuotesAndBackslashTextFormat(t *testing.T) {
+	secret := `p@ss"word\path`
+	var buf bytes.Buffer
+	logger := newWithWriter(&buf, "info", "text", []string{secret})
+	logger.Info("auth attempt", "key", secret)
+
+	out := buf.String()
+	if strings.Contains(out, secret) {
+		t.Fatalf("text log output leaked the secret with quotes:\n%s", out)
+	}
+	if !strings.Contains(out, "key=***") {
+		t.Fatalf("text log output does not contain key=***:\n%s", out)
+	}
+}
+
+// A secret that is a prefix of another one must not destroy the longer
+// pattern: replacements run longest-first, so qa-key never cuts qa-key-extra
+// short and leaves -extra visible.
+func TestPrefixSecretsAreAppliedLongestFirst(t *testing.T) {
+	var buf bytes.Buffer
+	logger := newWithWriter(&buf, "info", "json", []string{"qa-key", "qa-key-extra"})
+	logger.Info("keys", "full", "qa-key-extra", "short", "qa-key")
+
+	out := buf.String()
+	if strings.Contains(out, "extra") {
+		t.Fatalf("prefix redaction destroyed the longer secret and left its tail:\n%s", out)
+	}
+	if !strings.Contains(out, `"full":"***"`) {
+		t.Fatalf("longer secret is not fully redacted:\n%s", out)
+	}
+	if !strings.Contains(out, `"short":"***"`) {
+		t.Fatalf("shorter secret is not redacted:\n%s", out)
+	}
+}
+
+// Short secrets are still redacted (safety first), but the constructor warns
+// once about how many secrets are shorter than 8 characters, without ever
+// naming their values.
+func TestShortSecretsWarnWithoutValues(t *testing.T) {
+	var buf bytes.Buffer
+	logger := newWithWriter(&buf, "info", "json", []string{
+		"8081", "dup-secret", "dup-secret", "a-long-enough-secret",
+	})
+	logger.Info("listening", "addr", "[::]:8081", "note", "safe")
+
+	out := buf.String()
+	if strings.Contains(out, "8081") {
+		t.Fatalf("log output leaked or echoed the short secret:\n%s", out)
+	}
+	if !strings.Contains(out, `"addr":"[::]:***"`) {
+		t.Fatalf("short secret is not redacted inside values:\n%s", out)
+	}
+	if !strings.Contains(out, "shorter than 8") {
+		t.Fatalf("constructor warning about short secrets is missing:\n%s", out)
+	}
+	if !strings.Contains(out, `"secrets_shorter_than_8_chars":1`) {
+		t.Fatalf("warning must count short secrets after deduplication (want 1):\n%s", out)
+	}
+	if !strings.Contains(out, "safe") {
+		t.Fatalf("unrelated attributes must survive:\n%s", out)
+	}
+}
+
 func TestLevelFiltering(t *testing.T) {
 	var buf bytes.Buffer
 	logger := newWithWriter(&buf, "warn", "json", nil)
@@ -86,6 +175,24 @@ func TestLevelFiltering(t *testing.T) {
 	}
 	if !strings.Contains(out, "logged") {
 		t.Errorf("warn record must pass at warn level:\n%s", out)
+	}
+}
+
+func TestGroupAndWithAttrsAreRedacted(t *testing.T) {
+	var buf bytes.Buffer
+	base := newWithWriter(&buf, "info", "json", []string{"sticky-secret"})
+	logger := base.With(slog.String("preset", "sticky-secret"), slog.Group("grp", slog.String("inner", "sticky-secret")))
+	logger.Info("nested", "direct", "sticky-secret")
+
+	out := buf.String()
+	if strings.Contains(out, "sticky-secret") {
+		t.Fatalf("preformatted or grouped attributes leaked the secret:\n%s", out)
+	}
+	if !strings.Contains(out, `"direct":"***"`) {
+		t.Fatalf("record attribute is not redacted:\n%s", out)
+	}
+	if !strings.Contains(out, `"inner":"***"`) {
+		t.Fatalf("group member is not redacted:\n%s", out)
 	}
 }
 
