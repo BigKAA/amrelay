@@ -136,6 +136,10 @@ func (c *Config) serverProblems() []string {
 		p = append(p, fmt.Sprintf("api.listen and telemetry.listen must be different, both are %q", c.API.Listen))
 	}
 
+	if !positive(c.Telemetry.RefreshInterval) {
+		p = append(p, fmt.Sprintf("telemetry.refresh_interval must be positive, got %s", c.Telemetry.RefreshInterval))
+	}
+
 	if !oneOf(c.API.Auth.Type, authTypes) {
 		p = append(p, fmt.Sprintf("api.auth.type must be one of %s, got %q", joinOr(authTypes), c.API.Auth.Type))
 	}
@@ -144,10 +148,15 @@ func (c *Config) serverProblems() []string {
 		if len(c.API.Auth.Users) == 0 {
 			p = append(p, "api.auth.type=basic requires at least one user")
 		}
+		seenUsers := map[string]bool{}
 		for i, u := range c.API.Auth.Users {
 			if u.Username == "" {
 				p = append(p, fmt.Sprintf("api.auth.users[%d].username must not be empty", i))
 			}
+			if seenUsers[u.Username] {
+				p = append(p, fmt.Sprintf("api.auth.users[%d]: username %q is duplicated", i, u.Username))
+			}
+			seenUsers[u.Username] = true
 			if u.Password == "" {
 				p = append(p, fmt.Sprintf("api.auth.users[%d] (%q): password must not be empty; set password or password_file", i, u.Username))
 			}

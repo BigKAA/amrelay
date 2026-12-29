@@ -431,8 +431,6 @@ targets:
 // TestValidateFileReadableChecksUseRealFiles guards against a regression where
 // readability of referenced files is only checked against literal paths.
 func TestValidateFileReadableChecksUseRealFiles(t *testing.T) {
-	// Guard against a regression where readability of referenced files is
-	// checked against literal paths that never exist on test hosts.
 	path := filepath.Join(t.TempDir(), "ca.pem")
 	if err := os.WriteFile(path, []byte("ca"), 0o600); err != nil {
 		t.Fatal(err)
@@ -441,5 +439,43 @@ func TestValidateFileReadableChecksUseRealFiles(t *testing.T) {
 	cfg.Keep.CAFile = path
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("readable ca_file rejected: %v", err)
+	}
+}
+
+func TestValidateTelemetryRefreshInterval(t *testing.T) {
+	cfg := validConfig(t)
+	cfg.Telemetry.RefreshInterval = Duration{}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "telemetry.refresh_interval") {
+		t.Fatalf("zero telemetry.refresh_interval not rejected: %v", err)
+	}
+	cfg.Telemetry.RefreshInterval = Duration{Duration: -time.Second}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "telemetry.refresh_interval") {
+		t.Fatalf("negative telemetry.refresh_interval not rejected: %v", err)
+	}
+	cfg.Telemetry.RefreshInterval = Duration{Duration: 2 * time.Second}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("positive telemetry.refresh_interval rejected: %v", err)
+	}
+}
+
+func TestValidateDuplicateBasicUsers(t *testing.T) {
+	cfg := validConfig(t)
+	cfg.API.Auth.Type = "basic"
+	cfg.API.Auth.Users = []User{
+		{Username: "alice", Password: "pw1"},
+		{Username: "bob", Password: "pw"},
+		{Username: "alice", Password: "pw2"},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("duplicate usernames must be rejected")
+	}
+	if !strings.Contains(err.Error(), "alice") || !strings.Contains(err.Error(), "duplicated") {
+		t.Fatalf("error %q does not mention the duplicated username", err.Error())
+	}
+
+	cfg.API.Auth.Users[2].Username = "carol"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("distinct usernames rejected: %v", err)
 	}
 }
