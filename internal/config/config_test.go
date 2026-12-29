@@ -1004,3 +1004,31 @@ targets:
 		t.Errorf("label_conflict = %q, want override", target.LabelConflict)
 	}
 }
+
+func TestFlagUsageShowsRealDefaults(t *testing.T) {
+	fs, _ := newFlagSet()
+	cases := map[string]string{
+		"poll-interval":        "default 30s",
+		"resolve-after":        "default 2",
+		"queue-size":           "default 10000",
+		"shutdown-timeout":     "default 15s",
+		"refresh-interval":     "default 0",
+		"log-level":            "default info",
+		"log-format":           "default json",
+		"coordination-type":    "default none",
+		"api-listen":           "default :8080",
+		"telemetry-listen":     "default :8081",
+		"telemetry-ui-enabled": "default true",
+		"keep-api-key-file":    "prefer api_key_file",
+	}
+	for name, want := range cases {
+		f := fs.Lookup(name)
+		if f == nil {
+			t.Errorf("flag --%s is not registered", name)
+			continue
+		}
+		if !strings.Contains(f.Usage, want) {
+			t.Errorf("usage of --%s = %q, does not mention %q", name, f.Usage, want)
+		}
+	}
+}
