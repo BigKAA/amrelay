@@ -2,8 +2,9 @@
 //
 // amrelay relays alerts between several Prometheus Alertmanager instances
 // and a centralized Keep. The binary has three subcommands dispatched with
-// the standard flag package: serve (the default when the first argument is
-// not a known subcommand), check-config and version.
+// the standard flag package: serve (the default when the first argument
+// starts with "-", so plain "amrelay --config ..." serves), check-config
+// and version; any other leading word is rejected as an unknown command.
 package main
 
 import (
