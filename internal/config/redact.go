@@ -26,6 +26,7 @@ func (c *Config) Redacted() *Config {
 		t := &out.Targets[i]
 		t.Password = RedactedMarker
 		t.BearerToken = RedactedMarker
+		t.URL = redactURLCredentials(t.URL)
 		for j := range t.URLs {
 			t.URLs[j] = redactURLCredentials(t.URLs[j])
 		}

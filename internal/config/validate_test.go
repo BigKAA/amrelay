@@ -250,6 +250,7 @@ func TestRedactedMasksURLUserinfo(t *testing.T) {
 	// reaches Redacted anyway, its password must not leak into the output.
 	cfg := validConfig(t)
 	cfg.Keep.URL = "https://user:keep-url-secret@keep.example.com/path"
+	cfg.Targets[0].URL = "https://single:single-url-secret@am.example:9093"
 	cfg.Targets[0].URLs = []string{
 		"https://am:target-url-secret@am.example:9093",
 		"https://plain.example:9093", // must stay untouched
@@ -261,7 +262,7 @@ func TestRedactedMasksURLUserinfo(t *testing.T) {
 	}
 	yamlText := string(data)
 
-	for _, secret := range []string{"keep-url-secret", "target-url-secret"} {
+	for _, secret := range []string{"keep-url-secret", "single-url-secret", "target-url-secret"} {
 		if strings.Contains(yamlText, secret) {
 			t.Errorf("redacted YAML leaks the URL password %q:\n%s", secret, yamlText)
 		}
@@ -269,6 +270,9 @@ func TestRedactedMasksURLUserinfo(t *testing.T) {
 	// url.String percent-encodes < and > inside userinfo, hence %3Credacted%3E.
 	if !strings.Contains(yamlText, "https://user:%3Credacted%3E@keep.example.com/path") {
 		t.Errorf("redacted YAML does not mask keep.url password:\n%s", yamlText)
+	}
+	if !strings.Contains(yamlText, "https://single:%3Credacted%3E@am.example:9093") {
+		t.Errorf("redacted YAML does not mask the single target url password:\n%s", yamlText)
 	}
 	if !strings.Contains(yamlText, "https://am:%3Credacted%3E@am.example:9093") {
 		t.Errorf("redacted YAML does not mask the target URL password:\n%s", yamlText)
@@ -509,5 +513,25 @@ func TestValidateListenAddressNormalization(t *testing.T) {
 		if err := cfg.Validate(); err != nil {
 			t.Errorf("listen pair %v must be accepted, got %v", pair, err)
 		}
+	}
+}
+
+// Validation messages must not carry credentials: the URL in a target
+// problem report is rendered with its password masked.
+func TestValidationMessagesDoNotLeakURLCredentials(t *testing.T) {
+	cfg := validConfig(t)
+	cfg.Targets[0].URLs = []string{"https://user:target-pass@am.example:9093"}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("credentials in URL must be rejected")
+	}
+	if strings.Contains(err.Error(), "target-pass") {
+		t.Fatalf("validation error leaks the URL password:\n%v", err)
+	}
+	if !strings.Contains(err.Error(), "credentials in URL are not allowed") {
+		t.Fatalf("validation error lost the problem description:\n%v", err)
+	}
+	if !strings.Contains(err.Error(), "%3Credacted%3E") {
+		t.Fatalf("validation error does not show the masked URL:\n%v", err)
 	}
 }

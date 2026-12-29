@@ -204,7 +204,9 @@ func (c *Config) targetProblems() []string {
 				continue
 			}
 			if urlHasCredentials(raw) {
-				p = append(p, fmt.Sprintf("%s: url %q: %s", label, raw, credentialsInURLProblem))
+				// Mask the password: the message goes to stderr and later to
+				// status output, so it must not carry the credential.
+				p = append(p, fmt.Sprintf("%s: url %q: %s", label, redactURLCredentials(raw), credentialsInURLProblem))
 				continue
 			}
 			if urlSeen[raw] {
