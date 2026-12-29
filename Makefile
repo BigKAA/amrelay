@@ -54,9 +54,15 @@ DOCKER_RUN = docker run --rm \
 .PHONY: pull build vet test test-coverage lint fmt docker docker-load clean help
 
 ## build: compile all packages
+# The output is written into /tmp inside the container, outside the mounted
+# repository, so the working tree stays clean: `go build ./...` would
+# otherwise drop a binary into the repository root when it matches exactly
+# one main package. With several main packages every executable still lands
+# in /tmp/amrelay-bin/.
 build:
 	$(call remove_old,build)
-	$(DOCKER_RUN) --name $(CN)-build $(GO_IMAGE) go build ./...
+	$(DOCKER_RUN) --name $(CN)-build $(GO_IMAGE) \
+		sh -c 'mkdir -p /tmp/amrelay-bin && go build -o /tmp/amrelay-bin/ ./...'
 
 ## vet: run go vet on all packages
 vet:
