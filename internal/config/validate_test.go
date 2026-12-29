@@ -54,6 +54,12 @@ func TestValidateProblems(t *testing.T) {
 		{"empty keep url", func(c *Config) { c.Keep.URL = "" }, "keep.url"},
 		{"non http keep url", func(c *Config) { c.Keep.URL = "ftp://keep.example.com" }, "keep.url"},
 		{"hostless keep url", func(c *Config) { c.Keep.URL = "https://" }, "keep.url"},
+		{"keep url with embedded credentials", func(c *Config) {
+			c.Keep.URL = "https://user:pass@keep.example.com"
+		}, "keep.url: credentials in URL are not allowed, use the username/password or api_key fields"},
+		{"target url with embedded credentials", func(c *Config) {
+			c.Targets[0].URLs = []string{"https://user:pass@am.example:9093"}
+		}, "credentials in URL are not allowed"},
 		{"empty keep api key", func(c *Config) { c.Keep.APIKey = "" }, "keep.api_key"},
 		{"bad log level", func(c *Config) { c.Log.Level = "loud" }, "log.level"},
 		{"bad log format", func(c *Config) { c.Log.Format = "csv" }, "log.format"},
@@ -237,6 +243,39 @@ func TestValidateValidVariants(t *testing.T) {
 			t.Fatalf("legal target name rejected: %v", err)
 		}
 	})
+}
+
+func TestRedactedMasksURLUserinfo(t *testing.T) {
+	// Defense in depth: validation rejects credentials in URLs, but if one
+	// reaches Redacted anyway, its password must not leak into the output.
+	cfg := validConfig(t)
+	cfg.Keep.URL = "https://user:keep-url-secret@keep.example.com/path"
+	cfg.Targets[0].URLs = []string{
+		"https://am:target-url-secret@am.example:9093",
+		"https://plain.example:9093", // must stay untouched
+	}
+
+	data, err := yaml.Marshal(cfg.Redacted())
+	if err != nil {
+		t.Fatalf("marshal redacted config: %v", err)
+	}
+	yamlText := string(data)
+
+	for _, secret := range []string{"keep-url-secret", "target-url-secret"} {
+		if strings.Contains(yamlText, secret) {
+			t.Errorf("redacted YAML leaks the URL password %q:\n%s", secret, yamlText)
+		}
+	}
+	// url.String percent-encodes < and > inside userinfo, hence %3Credacted%3E.
+	if !strings.Contains(yamlText, "https://user:%3Credacted%3E@keep.example.com/path") {
+		t.Errorf("redacted YAML does not mask keep.url password:\n%s", yamlText)
+	}
+	if !strings.Contains(yamlText, "https://am:%3Credacted%3E@am.example:9093") {
+		t.Errorf("redacted YAML does not mask the target URL password:\n%s", yamlText)
+	}
+	if !strings.Contains(yamlText, "https://plain.example:9093") {
+		t.Errorf("redacted YAML lost a clean URL:\n%s", yamlText)
+	}
 }
 
 func TestRedactedReplacesSecrets(t *testing.T) {

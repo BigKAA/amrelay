@@ -4,6 +4,8 @@
 package config
 
 import (
+	"net/url"
+
 	"gopkg.in/yaml.v3"
 )
 
@@ -12,16 +14,21 @@ const RedactedMarker = "<redacted>"
 
 // Redacted returns a deep copy of the configuration with every secret value
 // replaced by RedactedMarker: keep.api_key, target passwords and bearer
-// tokens, all target header values, auth tokens and user passwords. *_file
-// paths are kept so operators can see where secrets come from. The original
-// configuration is not modified.
+// tokens, all target header values, auth tokens and user passwords, plus the
+// password of any URL that somehow carries userinfo. *_file paths are kept so
+// operators can see where secrets come from. The original configuration is
+// not modified.
 func (c *Config) Redacted() *Config {
 	out := c.clone()
 	out.Keep.APIKey = RedactedMarker
+	out.Keep.URL = redactURLCredentials(out.Keep.URL)
 	for i := range out.Targets {
 		t := &out.Targets[i]
 		t.Password = RedactedMarker
 		t.BearerToken = RedactedMarker
+		for j := range t.URLs {
+			t.URLs[j] = redactURLCredentials(t.URLs[j])
+		}
 		for key := range t.Headers {
 			t.Headers[key] = RedactedMarker
 		}
@@ -33,6 +40,19 @@ func (c *Config) Redacted() *Config {
 		out.API.Auth.Users[i].Password = RedactedMarker
 	}
 	return out
+}
+
+// redactURLCredentials masks the password of a URL that carries userinfo.
+// Clean URLs and usernames-only userinfo pass through unchanged.
+func redactURLCredentials(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return raw
+	}
+	if _, hasPassword := u.User.Password(); hasPassword {
+		u.User = url.UserPassword(u.User.Username(), RedactedMarker)
+	}
+	return u.String()
 }
 
 // clone deep-copies the configuration through a YAML round-trip, which keeps

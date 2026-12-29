@@ -53,6 +53,8 @@ func (c *Config) problems() []string {
 	}
 	if !validHTTPURL(c.Keep.URL) {
 		p = append(p, fmt.Sprintf("keep.url must be a non-empty http(s) URL, got %q", c.Keep.URL))
+	} else if urlHasCredentials(c.Keep.URL) {
+		p = append(p, fmt.Sprintf("keep.url: %s", credentialsInURLProblem))
 	}
 	if c.Keep.APIKey == "" {
 		p = append(p, "keep.api_key is empty; set api_key or api_key_file")
@@ -191,6 +193,10 @@ func (c *Config) targetProblems() []string {
 				p = append(p, fmt.Sprintf("%s: url must be a valid http(s) URL, got %q", label, raw))
 				continue
 			}
+			if urlHasCredentials(raw) {
+				p = append(p, fmt.Sprintf("%s: url %q: %s", label, raw, credentialsInURLProblem))
+				continue
+			}
 			if urlSeen[raw] {
 				p = append(p, fmt.Sprintf("%s: url %q is duplicated within the target", label, raw))
 			}
@@ -260,6 +266,10 @@ func labelProblem(where string, labels map[string]string) string {
 	return ""
 }
 
+// credentialsInURLProblem explains why URLs with embedded userinfo are
+// rejected: credentials in a URL leak into status output and logs.
+const credentialsInURLProblem = "credentials in URL are not allowed, use the username/password or api_key fields"
+
 // validHTTPURL reports whether s parses as an absolute http(s) URL with a host.
 func validHTTPURL(s string) bool {
 	u, err := url.Parse(s)
@@ -267,6 +277,12 @@ func validHTTPURL(s string) bool {
 		return false
 	}
 	return u.Scheme == "http" || u.Scheme == "https"
+}
+
+// urlHasCredentials reports whether the URL carries userinfo (user:pass@host).
+func urlHasCredentials(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && u.User != nil
 }
 
 // fileReadable reports whether the path exists and can be opened for reading.
