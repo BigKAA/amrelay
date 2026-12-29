@@ -103,11 +103,14 @@ fmt:
 			gofmt -w .'
 
 ## docker: build a multi-arch image (linux/amd64 + linux/arm64) into an OCI archive in tmp/; PUSH=1 publishes it to the registry
+# --provenance=false keeps buildx from adding provenance attestation
+# manifests, which would appear in the index as unknown/unknown platforms.
 docker:
 	@mkdir -p $(DIST_DIR)
 	@docker buildx inspect $(BUILDER) >/dev/null 2>&1 || docker buildx create --name $(BUILDER)
 	docker buildx build --builder $(BUILDER) \
 		--platform linux/amd64,linux/arm64 \
+		--provenance=false \
 		-t $(IMAGE):$(VERSION) \
 		$(if $(PUSH),--push,--output type=oci,dest=$(DIST_DIR)/amrelay-$(VERSION)-multiarch.tar) \
 		.
