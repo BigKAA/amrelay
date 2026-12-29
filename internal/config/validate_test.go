@@ -1,0 +1,406 @@
+// Tests for configuration validation (Validate) and secret redaction (Redacted).
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// validConfig returns a minimal configuration that passes validation,
+// with defaults applied as Load would do.
+func validConfig(t *testing.T) *Config {
+	t.Helper()
+	cfg := &Config{
+		Mode: "classic",
+		Keep: Keep{
+			URL:    "https://keep.example.com",
+			APIKey: "keep-key",
+		},
+		Targets: []Target{
+			{
+				Name: "billing",
+				URLs: []string{"https://am-billing.example:9093"},
+			},
+		},
+	}
+	applyDefaults(cfg)
+	return cfg
+}
+
+func TestValidateValidConfig(t *testing.T) {
+	if err := validConfig(t).Validate(); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+}
+
+func TestValidateProblems(t *testing.T) {
+	dir := t.TempDir()
+	certFile := writeFile(t, dir, "cert.pem", "cert\n")
+	keyFile := writeFile(t, dir, "key.pem", "key\n")
+
+	// mutate receives a valid config and breaks exactly one aspect of it.
+	cases := []struct {
+		name   string
+		mutate func(c *Config)
+		want   string // a fragment the reported problem must contain
+	}{
+		{"empty mode", func(c *Config) { c.Mode = "" }, "mode"},
+		{"unknown mode", func(c *Config) { c.Mode = "mirror" }, "mode"},
+		{"empty keep url", func(c *Config) { c.Keep.URL = "" }, "keep.url"},
+		{"non http keep url", func(c *Config) { c.Keep.URL = "ftp://keep.example.com" }, "keep.url"},
+		{"hostless keep url", func(c *Config) { c.Keep.URL = "https://" }, "keep.url"},
+		{"empty keep api key", func(c *Config) { c.Keep.APIKey = "" }, "keep.api_key"},
+		{"bad log level", func(c *Config) { c.Log.Level = "loud" }, "log.level"},
+		{"bad log format", func(c *Config) { c.Log.Format = "csv" }, "log.format"},
+		{"zero poll interval", func(c *Config) { c.PollInterval = Duration{} }, "poll_interval"},
+		{"negative poll interval", func(c *Config) { c.PollInterval = Duration{Duration: -time.Second} }, "poll_interval"},
+		{"zero queue size", func(c *Config) { c.QueueSize = 0 }, "queue_size"},
+		{"zero shutdown timeout", func(c *Config) { c.ShutdownTimeout = Duration{} }, "shutdown_timeout"},
+		{"zero reconcile interval", func(c *Config) { c.Keep.ReconcileInterval = Duration{} }, "reconcile_interval"},
+		{"negative reconcile interval", func(c *Config) { c.Keep.ReconcileInterval = Duration{Duration: -time.Minute} }, "reconcile_interval"},
+		{"zero resolve after", func(c *Config) { c.ResolveAfter = 0 }, "resolve_after"},
+		{"negative resolve after", func(c *Config) { c.ResolveAfter = -1 }, "resolve_after"},
+		{"negative refresh interval", func(c *Config) { c.RefreshInterval = Duration{Duration: -time.Hour} }, "refresh_interval"},
+		{"no targets", func(c *Config) { c.Targets = nil }, "targets"},
+		{"empty target name", func(c *Config) { c.Targets[0].Name = "" }, "name"},
+		{"uppercase target name", func(c *Config) { c.Targets[0].Name = "Billing" }, "name"},
+		{"target name with dots", func(c *Config) { c.Targets[0].Name = "billing.io" }, "name"},
+		{"target name too long", func(c *Config) { c.Targets[0].Name = strings.Repeat("a", 65) }, "name"},
+		{"target without urls", func(c *Config) { c.Targets[0].URLs = nil }, "at least one url"},
+		{"target with non http url", func(c *Config) { c.Targets[0].URLs = []string{"ftp://am.example:9093"} }, "ftp://am.example:9093"},
+		{"target with hostless url", func(c *Config) { c.Targets[0].URLs = []string{"https://"} }, "https://"},
+		{"duplicate urls in target", func(c *Config) {
+			c.Targets[0].URLs = []string{"https://am.example:9093", "https://am.example:9093"}
+		}, "duplicate"},
+		{"negative target timeout", func(c *Config) { c.Targets[0].Timeout = Duration{Duration: -3 * time.Second} }, "timeout"},
+		{"negative target poll interval", func(c *Config) { c.Targets[0].PollInterval = Duration{Duration: -time.Second} }, "poll_interval"},
+		{"bad global label name", func(c *Config) { c.Labels = map[string]string{"bad-name": "v"} }, "bad-name"},
+		{"empty global label value", func(c *Config) { c.Labels = map[string]string{"env": ""} }, "env"},
+		{"bad target label name", func(c *Config) { c.Targets[0].Labels = map[string]string{"1bad": "v"} }, "1bad"},
+		{"empty target label value", func(c *Config) { c.Targets[0].Labels = map[string]string{"team": ""} }, "team"},
+		{"bad label conflict", func(c *Config) { c.Targets[0].LabelConflict = "merge" }, "label_conflict"},
+		{"fork target without provider id", func(c *Config) {
+			c.Mode = "fork"
+			c.Targets[0].Keep.ProviderID = ""
+		}, "provider_id"},
+		{"bad coordination type", func(c *Config) { c.Coordination.Type = "raft" }, "coordination"},
+		{"zero lease duration", func(c *Config) { c.Coordination.LeaseDuration = Duration{} }, "lease_duration"},
+		{"static without shard count", func(c *Config) { c.Coordination.Type = "static" }, "shard_count"},
+		{"static shard index out of range", func(c *Config) {
+			c.Coordination.Type = "static"
+			c.Coordination.ShardCount = 4
+			c.Coordination.ShardIndex = 4
+		}, "shard_index"},
+		{"negative shard index", func(c *Config) {
+			c.Coordination.Type = "static"
+			c.Coordination.ShardCount = 4
+			c.Coordination.ShardIndex = -1
+		}, "shard_index"},
+		{"empty api listen", func(c *Config) { c.API.Listen = "" }, "api.listen"},
+		{"empty telemetry listen", func(c *Config) { c.Telemetry.Listen = "" }, "telemetry.listen"},
+		{"same listen addresses", func(c *Config) { c.Telemetry.Listen = c.API.Listen }, "different"},
+		{"bad auth type", func(c *Config) { c.API.Auth.Type = "kerberos" }, "auth"},
+		{"basic without users", func(c *Config) { c.API.Auth.Type = "basic" }, "user"},
+		{"basic user without password", func(c *Config) {
+			c.API.Auth.Type = "basic"
+			c.API.Auth.Users = []User{{Username: "alice"}}
+		}, "password"},
+		{"basic user without username", func(c *Config) {
+			c.API.Auth.Type = "basic"
+			c.API.Auth.Users = []User{{Password: "pw"}}
+		}, "username"},
+		{"bearer without tokens", func(c *Config) { c.API.Auth.Type = "bearer" }, "token"},
+		{"api tls without key file", func(c *Config) { c.API.TLS.CertFile = certFile }, "key_file"},
+		{"api tls without cert file", func(c *Config) { c.API.TLS.KeyFile = keyFile }, "cert_file"},
+		{"telemetry tls without key file", func(c *Config) { c.Telemetry.TLS.CertFile = certFile }, "key_file"},
+		{"api tls with unreadable cert", func(c *Config) {
+			c.API.TLS.CertFile = "/nonexistent/cert.pem"
+			c.API.TLS.KeyFile = keyFile
+		}, "/nonexistent/cert.pem"},
+		{"keep ca file unreadable", func(c *Config) { c.Keep.CAFile = "/nonexistent/ca.pem" }, "/nonexistent/ca.pem"},
+		{"target ca file unreadable", func(c *Config) { c.Targets[0].CAFile = "/nonexistent/ca.pem" }, "/nonexistent/ca.pem"},
+		{"api client ca unreadable", func(c *Config) {
+			c.API.TLS.CertFile = certFile
+			c.API.TLS.KeyFile = keyFile
+			c.API.TLS.ClientCAFile = "/nonexistent/client-ca.pem"
+		}, "/nonexistent/client-ca.pem"},
+		{"telemetry client ca unreadable", func(c *Config) {
+			c.Telemetry.TLS.CertFile = certFile
+			c.Telemetry.TLS.KeyFile = keyFile
+			c.Telemetry.TLS.ClientCAFile = "/nonexistent/client-ca.pem"
+		}, "/nonexistent/client-ca.pem"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfig(t)
+			tc.mutate(cfg)
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("expected a validation problem containing %q, got nil", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateListsAllProblems(t *testing.T) {
+	cfg := validConfig(t)
+	cfg.Keep.APIKey = ""
+	cfg.QueueSize = 0
+	cfg.Targets[0].Name = "Bad"
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("expected problems, got nil")
+	}
+	for _, want := range []string{"keep.api_key", "queue_size", "Bad"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not mention %q (all problems must be listed)", err.Error(), want)
+		}
+	}
+}
+
+func TestValidateValidVariants(t *testing.T) {
+	dir := t.TempDir()
+	caFile := writeFile(t, dir, "ca.pem", "ca\n")
+	certFile := writeFile(t, dir, "cert.pem", "cert\n")
+	keyFile := writeFile(t, dir, "key.pem", "key\n")
+
+	t.Run("fork with provider id", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.Mode = "fork"
+		cfg.Targets[0].Keep.ProviderID = "provider-1"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("fork config rejected: %v", err)
+		}
+	})
+
+	t.Run("static shards", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.Coordination.Type = "static"
+		cfg.Coordination.ShardIndex = 1
+		cfg.Coordination.ShardCount = 4
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("static coordination rejected: %v", err)
+		}
+	})
+
+	t.Run("basic auth with users", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.API.Auth.Type = "basic"
+		cfg.API.Auth.Users = []User{{Username: "alice", Password: "pw"}}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("basic auth rejected: %v", err)
+		}
+	})
+
+	t.Run("bearer auth with tokens", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.API.Auth.Type = "bearer"
+		cfg.API.Auth.Tokens = []string{"t1"}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("bearer auth rejected: %v", err)
+		}
+	})
+
+	t.Run("full tls with readable files", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.API.TLS = TLS{CertFile: certFile, KeyFile: keyFile, ClientCAFile: caFile}
+		cfg.Telemetry.TLS = TLS{CertFile: certFile, KeyFile: keyFile}
+		cfg.Keep.CAFile = caFile
+		cfg.Targets[0].CAFile = caFile
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("tls config rejected: %v", err)
+		}
+	})
+
+	t.Run("server name with insecure skip verify", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.Keep.InsecureSkipVerify = true
+		cfg.Keep.ServerName = "keep.internal"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("config rejected: %v", err)
+		}
+	})
+
+	t.Run("long but legal target name", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.Targets[0].Name = "a" + strings.Repeat("b", 61) + "c"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("legal target name rejected: %v", err)
+		}
+	})
+}
+
+func TestRedactedReplacesSecrets(t *testing.T) {
+	cfg := validConfig(t)
+	// Secret values and *_file paths are deliberately different strings, so a
+	// leaked value cannot hide inside a kept path.
+	cfg.Keep.APIKey = "keep-key-value"
+	cfg.Targets[0].Password = "target-secret"
+	cfg.Targets[0].PasswordFile = "/run/secrets/target-password"
+	cfg.Targets[0].BearerToken = "bearer-secret"
+	cfg.Targets[0].BearerTokenFile = "/run/secrets/bearer-token"
+	cfg.Targets[0].Headers = map[string]string{"X-Tenant": "tenant-secret"}
+	cfg.API.Auth.Type = "bearer"
+	cfg.API.Auth.Tokens = []string{"token-one-value", "token-two-value"}
+	cfg.API.Auth.Users = []User{{Username: "bob", Password: "bob-secret", PasswordFile: "/run/secrets/bob-password"}}
+
+	data, err := yaml.Marshal(cfg.Redacted())
+	if err != nil {
+		t.Fatalf("marshal redacted config: %v", err)
+	}
+	yamlText := string(data)
+
+	for _, secret := range []string{
+		"keep-key-value", "target-secret", "bearer-secret", "tenant-secret",
+		"token-one-value", "token-two-value", "bob-secret",
+	} {
+		if strings.Contains(yamlText, secret) {
+			t.Errorf("redacted YAML still contains secret %q:\n%s", secret, yamlText)
+		}
+	}
+	for _, want := range []string{
+		"api_key: <redacted>", "password: <redacted>",
+		"bearer_token: <redacted>", "X-Tenant: <redacted>",
+	} {
+		if !strings.Contains(yamlText, want) {
+			t.Errorf("redacted YAML does not contain %q:\n%s", want, yamlText)
+		}
+	}
+	for _, path := range []string{
+		"/run/secrets/target-password", "/run/secrets/bearer-token", "/run/secrets/bob-password",
+	} {
+		if !strings.Contains(yamlText, path) {
+			t.Errorf("redacted YAML lost the *_file path %q:\n%s", path, yamlText)
+		}
+	}
+
+	// The source config must stay untouched.
+	if cfg.Keep.APIKey != "keep-key-value" || cfg.Targets[0].Password != "target-secret" {
+		t.Fatal("Redacted modified the original config")
+	}
+}
+
+func TestRedactedYAMLKeepsKeys(t *testing.T) {
+	// A config without defaults: unset sections must not appear in the YAML.
+	cfg := &Config{
+		Mode: "fork",
+		Keep: Keep{URL: "https://keep.example.com", APIKey: "k"},
+		Targets: []Target{
+			{Name: "billing", URLs: []string{"https://am.example:9093"}, Keep: TargetKeep{ProviderID: "p1"}},
+		},
+	}
+	data, err := yaml.Marshal(cfg.Redacted())
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	yamlText := string(data)
+	for _, key := range []string{"mode:", "keep:", "url:", "api_key:", "targets:", "name:", "urls:"} {
+		if !strings.Contains(yamlText, key) {
+			t.Errorf("redacted YAML lost key %q:\n%s", key, yamlText)
+		}
+	}
+	// Sections that were never set must not appear.
+	for _, key := range []string{"coordination:", "api:", "telemetry:", "labels:"} {
+		if strings.Contains(yamlText, key) {
+			t.Errorf("redacted YAML contains empty section %q:\n%s", key, yamlText)
+		}
+	}
+}
+
+func TestSpecExampleLoadsAndValidates(t *testing.T) {
+	dir := t.TempDir()
+	keepKey := writeFile(t, dir, "keep-api-key", "keep-key-value\n")
+	tokensFile := writeFile(t, dir, "amrelay-tokens", "token-1\ntoken-2\n")
+	targetPassword := writeFile(t, dir, "am-billing-password", "billing-pw\n")
+	caKeep := writeFile(t, dir, "ca-keep.pem", "keep ca\n")
+	caAm := writeFile(t, dir, "ca-am.pem", "am ca\n")
+
+	doc := `
+mode: fork
+
+keep:
+  url: https://keep.example.com
+  api_key_file: ` + keepKey + `
+  ca_file: ` + caKeep + `
+  reconcile_interval: 10m
+
+log:
+  level: info
+  format: json
+
+poll_interval: 30s
+resolve_after: 2
+queue_size: 10000
+shutdown_timeout: 15s
+
+labels:
+  environment: production
+
+coordination:
+  type: k8s
+  lease_duration: 30s
+
+api:
+  listen: ":8080"
+  auth:
+    type: bearer
+    tokens_file: ` + tokensFile + `
+
+telemetry:
+  listen: ":8081"
+  ui_enabled: true
+  refresh_interval: 5s
+
+targets:
+  - name: billing
+    urls: ["https://am-billing-1.example:9093", "https://am-billing-2.example:9093"]
+    username: amrelay
+    password_file: ` + targetPassword + `
+    ca_file: ` + caAm + `
+    poll_interval: 15s
+    labels:
+      system: billing
+    label_conflict: override
+    keep:
+      provider_id: 6a1f0c2e-0000-0000-0000-000000000000
+`
+	path := writeFile(t, dir, "config.yaml", doc)
+	cfg := loadConfig(t, "--config", path)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("spec example rejected: %v", err)
+	}
+	if cfg.Mode != "fork" {
+		t.Errorf("mode = %q, want fork", cfg.Mode)
+	}
+	if cfg.Targets[0].Password != "billing-pw" {
+		t.Errorf("target password not resolved from file: %q", cfg.Targets[0].Password)
+	}
+	if len(cfg.API.Auth.Tokens) != 2 {
+		t.Errorf("tokens = %v, want two from tokens_file", cfg.API.Auth.Tokens)
+	}
+}
+
+// TestValidateFileReadableChecksUseRealFiles guards against a regression where
+// readability of referenced files is only checked against literal paths.
+func TestValidateFileReadableChecksUseRealFiles(t *testing.T) {
+	// Guard against a regression where readability of referenced files is
+	// checked against literal paths that never exist on test hosts.
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(path, []byte("ca"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := validConfig(t)
+	cfg.Keep.CAFile = path
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("readable ca_file rejected: %v", err)
+	}
+}

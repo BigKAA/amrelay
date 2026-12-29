@@ -1,0 +1,296 @@
+// Validation of the assembled configuration. Validate reports every problem
+// it finds at once, so operators see the full picture after check-config.
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+)
+
+// targetNamePattern constrains target names (Prometheus-job-like identifiers).
+var targetNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?$`)
+
+// labelNamePattern constrains Prometheus label names.
+var labelNamePattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+// allowed value sets.
+var (
+	logLevels           = []string{"debug", "info", "warn", "error"}
+	logFormats          = []string{"json", "text"}
+	modes               = []string{"classic", "fork"}
+	coordinationTypes   = []string{"none", "static", "k8s"}
+	authTypes           = []string{"none", "basic", "bearer"}
+	labelConflictPolicy = []string{"override", "keep"}
+)
+
+// Validate returns nil when the configuration is usable, otherwise an error
+// listing every problem found.
+func (c *Config) Validate() error {
+	problems := c.problems()
+	if len(problems) == 0 {
+		return nil
+	}
+	return fmt.Errorf("invalid configuration (%d problem%s):\n  - %s",
+		len(problems), plural(len(problems)), strings.Join(problems, "\n  - "))
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
+}
+
+// problems collects all validation problems.
+func (c *Config) problems() []string {
+	var p []string
+
+	if !oneOf(c.Mode, modes) {
+		p = append(p, fmt.Sprintf("mode must be one of %s, got %q", joinOr(modes), c.Mode))
+	}
+	if !validHTTPURL(c.Keep.URL) {
+		p = append(p, fmt.Sprintf("keep.url must be a non-empty http(s) URL, got %q", c.Keep.URL))
+	}
+	if c.Keep.APIKey == "" {
+		p = append(p, "keep.api_key is empty; set api_key or api_key_file")
+	}
+	if c.Keep.CAFile != "" && !fileReadable(c.Keep.CAFile) {
+		p = append(p, fmt.Sprintf("keep.ca_file %q is not readable", c.Keep.CAFile))
+	}
+	if !oneOf(c.Log.Level, logLevels) {
+		p = append(p, fmt.Sprintf("log.level must be one of %s, got %q", joinOr(logLevels), c.Log.Level))
+	}
+	if !oneOf(c.Log.Format, logFormats) {
+		p = append(p, fmt.Sprintf("log.format must be one of %s, got %q", joinOr(logFormats), c.Log.Format))
+	}
+
+	if !positive(c.PollInterval) {
+		p = append(p, fmt.Sprintf("poll_interval must be positive, got %s", c.PollInterval))
+	}
+	if c.QueueSize <= 0 {
+		p = append(p, fmt.Sprintf("queue_size must be positive, got %d", c.QueueSize))
+	}
+	if !positive(c.ShutdownTimeout) {
+		p = append(p, fmt.Sprintf("shutdown_timeout must be positive, got %s", c.ShutdownTimeout))
+	}
+	if !positive(c.Keep.ReconcileInterval) {
+		p = append(p, fmt.Sprintf("keep.reconcile_interval must be positive, got %s", c.Keep.ReconcileInterval))
+	}
+	if c.ResolveAfter < 1 {
+		p = append(p, fmt.Sprintf("resolve_after must be >= 1, got %d", c.ResolveAfter))
+	}
+	if c.RefreshInterval.Duration < 0 {
+		p = append(p, fmt.Sprintf("refresh_interval must be >= 0, got %s", c.RefreshInterval))
+	}
+
+	if len(c.Labels) > 0 {
+		if problem := labelProblem("labels", c.Labels); problem != "" {
+			p = append(p, problem)
+		}
+	}
+
+	p = append(p, c.coordinationProblems()...)
+	p = append(p, c.serverProblems()...)
+	p = append(p, c.targetProblems()...)
+
+	return p
+}
+
+// coordinationProblems validates the coordination section.
+func (c *Config) coordinationProblems() []string {
+	var p []string
+	coord := c.Coordination
+	if !oneOf(coord.Type, coordinationTypes) {
+		p = append(p, fmt.Sprintf("coordination.type must be one of %s, got %q", joinOr(coordinationTypes), coord.Type))
+	}
+	if !positive(coord.LeaseDuration) {
+		p = append(p, fmt.Sprintf("coordination.lease_duration must be positive, got %s", coord.LeaseDuration))
+	}
+	if coord.Type == "static" {
+		if coord.ShardCount < 1 {
+			p = append(p, fmt.Sprintf("coordination.shard_count must be >= 1 for static coordination, got %d", coord.ShardCount))
+		} else if coord.ShardIndex < 0 || coord.ShardIndex >= coord.ShardCount {
+			p = append(p, fmt.Sprintf("coordination.shard_index must be in [0, %d) for shard_count %d, got %d",
+				coord.ShardCount, coord.ShardCount, coord.ShardIndex))
+		}
+	}
+	return p
+}
+
+// serverProblems validates the api and telemetry server sections.
+func (c *Config) serverProblems() []string {
+	var p []string
+
+	if c.API.Listen == "" {
+		p = append(p, "api.listen must not be empty")
+	}
+	if c.Telemetry.Listen == "" {
+		p = append(p, "telemetry.listen must not be empty")
+	}
+	if c.API.Listen != "" && c.API.Listen == c.Telemetry.Listen {
+		p = append(p, fmt.Sprintf("api.listen and telemetry.listen must be different, both are %q", c.API.Listen))
+	}
+
+	if !oneOf(c.API.Auth.Type, authTypes) {
+		p = append(p, fmt.Sprintf("api.auth.type must be one of %s, got %q", joinOr(authTypes), c.API.Auth.Type))
+	}
+	switch c.API.Auth.Type {
+	case "basic":
+		if len(c.API.Auth.Users) == 0 {
+			p = append(p, "api.auth.type=basic requires at least one user")
+		}
+		for i, u := range c.API.Auth.Users {
+			if u.Username == "" {
+				p = append(p, fmt.Sprintf("api.auth.users[%d].username must not be empty", i))
+			}
+			if u.Password == "" {
+				p = append(p, fmt.Sprintf("api.auth.users[%d] (%q): password must not be empty; set password or password_file", i, u.Username))
+			}
+		}
+	case "bearer":
+		if len(c.API.Auth.Tokens) == 0 {
+			p = append(p, "api.auth.type=bearer requires at least one token; set tokens or tokens_file")
+		}
+	}
+
+	p = append(p, tlsProblems("api", c.API.TLS)...)
+	p = append(p, tlsProblems("telemetry", c.Telemetry.TLS)...)
+
+	return p
+}
+
+// targetProblems validates the target list.
+func (c *Config) targetProblems() []string {
+	var p []string
+
+	if len(c.Targets) == 0 {
+		return append(p, "targets list is empty; at least one target is required")
+	}
+
+	seen := map[string]bool{}
+	for i, t := range c.Targets {
+		label := fmt.Sprintf("targets[%d] (%q)", i, t.Name)
+		if t.Name == "" {
+			p = append(p, fmt.Sprintf("targets[%d]: name must not be empty", i))
+		} else if !targetNamePattern.MatchString(t.Name) {
+			p = append(p, fmt.Sprintf("%s: name must match %s, got %q", label, targetNamePattern, t.Name))
+		} else if seen[t.Name] {
+			p = append(p, fmt.Sprintf("%s: target names must be unique, %q is duplicated", label, t.Name))
+		}
+		seen[t.Name] = true
+
+		if len(t.URLs) == 0 {
+			p = append(p, fmt.Sprintf("%s: at least one url is required (url or urls)", label))
+		}
+		urlSeen := map[string]bool{}
+		for _, raw := range t.URLs {
+			if !validHTTPURL(raw) {
+				p = append(p, fmt.Sprintf("%s: url must be a valid http(s) URL, got %q", label, raw))
+				continue
+			}
+			if urlSeen[raw] {
+				p = append(p, fmt.Sprintf("%s: url %q is duplicated within the target", label, raw))
+			}
+			urlSeen[raw] = true
+		}
+
+		if t.Timeout.Duration < 0 {
+			p = append(p, fmt.Sprintf("%s: timeout must be positive, got %s", label, t.Timeout))
+		}
+		if t.PollInterval.Duration < 0 {
+			p = append(p, fmt.Sprintf("%s: poll_interval must be positive, got %s", label, t.PollInterval))
+		}
+
+		if len(t.Labels) > 0 {
+			if problem := labelProblem(fmt.Sprintf("target %q labels", t.Name), t.Labels); problem != "" {
+				p = append(p, problem)
+			}
+		}
+		if !oneOf(t.LabelConflict, labelConflictPolicy) {
+			p = append(p, fmt.Sprintf("%s: label_conflict must be one of %s, got %q", label, joinOr(labelConflictPolicy), t.LabelConflict))
+		}
+
+		if c.Mode == "fork" && t.Keep.ProviderID == "" {
+			p = append(p, fmt.Sprintf("%s: keep.provider_id is required in fork mode", label))
+		}
+
+		if t.CAFile != "" && !fileReadable(t.CAFile) {
+			p = append(p, fmt.Sprintf("%s: ca_file %q is not readable", label, t.CAFile))
+		}
+	}
+	return p
+}
+
+// tlsProblems validates a TLS section: cert_file and key_file must come
+// together, and every referenced file must be readable.
+func tlsProblems(section string, tls TLS) []string {
+	var p []string
+	if (tls.CertFile == "") != (tls.KeyFile == "") {
+		p = append(p, fmt.Sprintf("%s.tls: cert_file and key_file must be set together", section))
+	}
+	for _, field := range []struct {
+		name string
+		path string
+	}{
+		{"cert_file", tls.CertFile},
+		{"key_file", tls.KeyFile},
+		{"client_ca_file", tls.ClientCAFile},
+	} {
+		if field.path != "" && !fileReadable(field.path) {
+			p = append(p, fmt.Sprintf("%s.tls.%s %q is not readable", section, field.name, field.path))
+		}
+	}
+	return p
+}
+
+// labelProblem returns the first problem with a label map, or "" when the
+// labels are valid: names must be Prometheus label names, values non-empty.
+func labelProblem(where string, labels map[string]string) string {
+	for name, value := range labels {
+		if !labelNamePattern.MatchString(name) {
+			return fmt.Sprintf("%s: label name %q must match %s", where, name, labelNamePattern)
+		}
+		if value == "" {
+			return fmt.Sprintf("%s: label %q has an empty value", where, name)
+		}
+	}
+	return ""
+}
+
+// validHTTPURL reports whether s parses as an absolute http(s) URL with a host.
+func validHTTPURL(s string) bool {
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return u.Scheme == "http" || u.Scheme == "https"
+}
+
+// fileReadable reports whether the path exists and can be opened for reading.
+func fileReadable(path string) bool {
+	f, err := os.Open(path) // #nosec G304 -- path comes from operator configuration
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
+}
+
+func oneOf(value string, allowed []string) bool {
+	for _, a := range allowed {
+		if value == a {
+			return true
+		}
+	}
+	return false
+}
+
+func joinOr(values []string) string {
+	return strings.Join(values, "|")
+}
+
+// positive reports whether d is strictly greater than zero.
+func positive(d Duration) bool { return d.Duration > 0 }
