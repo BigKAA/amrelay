@@ -1,0 +1,35 @@
+# Version control
+.git/
+.gitignore
+.github/
+
+# Documentation
+*.md
+docs/
+
+# Deployment configs and examples
+charts/
+deploy/
+examples/
+
+# Licensing
+LICENSE
+NOTICE
+
+# Build artifacts
+tmp/
+*.test
+*.out
+
+# AI / IDE
+.serena/
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+.env.*
