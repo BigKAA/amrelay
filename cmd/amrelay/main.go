@@ -1,16 +1,193 @@
 // Package main is the entry point of the amrelay binary.
 //
 // amrelay relays alerts between several Prometheus Alertmanager instances
-// and a centralized Keep. The real wiring (configuration, polling, delivery)
-// is added in later milestones; for now the command only reports its version.
+// and a centralized Keep. The binary has three subcommands dispatched with
+// the standard flag package: serve (the default when the first argument is
+// not a known subcommand), check-config and version.
 package main
 
-import "fmt"
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/BigKAA/amrelay/internal/config"
+	"github.com/BigKAA/amrelay/internal/logging"
+	"github.com/BigKAA/amrelay/internal/server"
+)
 
 // version is overridden at build time with
 // -ldflags "-X main.version=<version>".
 var version = "dev"
 
 func main() {
-	fmt.Printf("amrelay version %s\n", version)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if code := dispatch(ctx, os.Args[1:], os.Stdout, os.Stderr); code != 0 {
+		os.Exit(code)
+	}
+}
+
+// dispatch routes to a subcommand. serve is the default when the first
+// argument is not a known subcommand, so plain "amrelay --config ..." serves.
+func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "serve":
+			return runServe(ctx, args[1:], stderr)
+		case "check-config":
+			return runCheckConfig(args[1:], stdout, stderr)
+		case "version":
+			return runVersion(stdout)
+		case "help", "-h", "--help":
+			printUsage(stdout)
+			return 0
+		}
+	}
+	return runServe(ctx, args, stderr)
+}
+
+// printUsage writes a short usage summary.
+func printUsage(w io.Writer) {
+	fmt.Fprintf(w, "amrelay version %s\n", version)
+	fmt.Fprintf(w, "\nUsage:\n  amrelay [serve] [flags]      run the relay\n")
+	fmt.Fprintf(w, "  amrelay check-config [flags] validate the configuration and print it redacted\n")
+	fmt.Fprintf(w, "  amrelay version              print the version\n")
+}
+
+// runVersion prints the version line.
+func runVersion(w io.Writer) int {
+	fmt.Fprintf(w, "amrelay version %s\n", version)
+	return 0
+}
+
+// runCheckConfig validates the configuration referenced by args. It prints
+// the redacted effective configuration to stdout on success (exit 0) or the
+// list of problems to stderr on failure (exit 1).
+func runCheckConfig(args []string, stdout, stderr io.Writer) int {
+	out, err := checkConfig(args)
+	if err != nil {
+		if isHelpRequest(err) {
+			printUsage(stdout)
+			return 0
+		}
+		fmt.Fprintf(stderr, "amrelay check-config: %v\n", err)
+		return 1
+	}
+	fmt.Fprint(stdout, out)
+	return 0
+}
+
+// isHelpRequest reports whether err comes from -h/--help flag parsing.
+func isHelpRequest(err error) bool {
+	return errors.Is(err, flag.ErrHelp)
+}
+
+// checkConfig loads and validates the configuration referenced by args.
+// On success it returns the redacted effective configuration as YAML; on
+// failure it returns an error listing every problem found.
+func checkConfig(args []string) (string, error) {
+	cfg, err := loadValidatedConfig(args)
+	if err != nil {
+		return "", err
+	}
+	data, err := yaml.Marshal(cfg.Redacted())
+	if err != nil {
+		return "", fmt.Errorf("render redacted configuration: %w", err)
+	}
+	return string(data), nil
+}
+
+// loadValidatedConfig assembles the configuration from all sources and
+// validates it.
+func loadValidatedConfig(args []string) (*config.Config, error) {
+	cfg, err := config.Load(args)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// runServe loads and validates the configuration, builds the logger with the
+// configured secret values, then starts the servers: telemetry first with
+// readiness turning true right after it is up, then the API server. On an
+// interruption signal readiness turns false at once, the API server shuts
+// down within shutdown_timeout, and telemetry stops last.
+func runServe(ctx context.Context, args []string, stderr io.Writer) int {
+	cfg, err := loadValidatedConfig(args)
+	if err != nil {
+		if isHelpRequest(err) {
+			printUsage(os.Stdout)
+			return 0
+		}
+		fmt.Fprintf(stderr, "amrelay serve: %v\n", err)
+		return 1
+	}
+
+	logger := logging.New(cfg.Log.Level, cfg.Log.Format, cfg.SecretValues())
+	slog.SetDefault(logger)
+
+	ready := &atomic.Bool{}
+
+	// Telemetry first: it is the dependency-free server (FR-O3).
+	telemetry, err := server.NewTelemetry(server.TelemetryOptions{
+		Listen:   cfg.Telemetry.Listen,
+		Ready:    ready.Load,
+		CertFile: cfg.Telemetry.TLS.CertFile,
+		KeyFile:  cfg.Telemetry.TLS.KeyFile,
+	})
+	if err != nil {
+		logger.Error("cannot start telemetry server", "error", err)
+		return 1
+	}
+	telemetry.Start()
+	ready.Store(true) // readiness once the configuration is loaded and telemetry is up
+	logger.Info("telemetry server started", "addr", telemetry.Addr().String())
+
+	api, err := server.NewAPI(server.APIOptions{
+		Listen:       cfg.API.Listen,
+		CertFile:     cfg.API.TLS.CertFile,
+		KeyFile:      cfg.API.TLS.KeyFile,
+		ClientCAFile: cfg.API.TLS.ClientCAFile,
+	})
+	if err != nil {
+		logger.Error("cannot start api server", "error", err)
+		ready.Store(false)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
+		defer cancel()
+		_ = telemetry.Shutdown(shutdownCtx)
+		return 1
+	}
+	api.Start()
+	logger.Info("api server started", "addr", api.Addr().String())
+	logger.Info("amrelay running", "mode", cfg.Mode, "targets", len(cfg.Targets))
+
+	// Wait for SIGINT/SIGTERM or context cancellation (tests).
+	<-ctx.Done()
+
+	ready.Store(false) // readiness flips at once; liveness stays up
+	logger.Info("shutdown signal received")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
+	defer cancel()
+	if err := api.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("api server shutdown", "error", err)
+	}
+	if err := telemetry.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("telemetry server shutdown", "error", err)
+	}
+	logger.Info("amrelay stopped")
+	return 0
 }

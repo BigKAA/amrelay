@@ -50,3 +50,31 @@ func (c *Config) clone() *Config {
 	}
 	return out
 }
+
+// SecretValues returns every secret value present in the configuration: the
+// keep API key, target passwords and bearer tokens, header values, auth
+// tokens and user passwords. Empty values are skipped so the logger never
+// redacts on an empty pattern.
+func (c *Config) SecretValues() []string {
+	var out []string
+	add := func(s string) {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	add(c.Keep.APIKey)
+	for _, t := range c.Targets {
+		add(t.Password)
+		add(t.BearerToken)
+		for _, v := range t.Headers {
+			add(v)
+		}
+	}
+	for _, token := range c.API.Auth.Tokens {
+		add(token)
+	}
+	for _, u := range c.API.Auth.Users {
+		add(u.Password)
+	}
+	return out
+}
