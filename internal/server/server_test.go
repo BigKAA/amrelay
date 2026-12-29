@@ -23,7 +23,7 @@ func get(t *testing.T, client *http.Client, url string) (int, string) {
 	if err != nil {
 		t.Fatalf("GET %s: %v", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("read body of %s: %v", url, err)
@@ -37,7 +37,7 @@ func TestTelemetryHealthzIsAlways200(t *testing.T) {
 		Ready:  func() bool { return false }, // not ready, liveness must not care
 	})
 	tel.Start()
-	defer tel.Shutdown(context.Background())
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
 
 	code, body := get(t, plainClient(), "http://"+hostPort(tel.Addr())+"/healthz")
 	if code != http.StatusOK {
@@ -55,7 +55,7 @@ func TestTelemetryReadyzFollowsCallback(t *testing.T) {
 		Ready:  func() bool { return ready },
 	})
 	tel.Start()
-	defer tel.Shutdown(context.Background())
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
 
 	base := "http://" + hostPort(tel.Addr())
 
@@ -86,7 +86,7 @@ func TestTelemetryReadyzFollowsCallback(t *testing.T) {
 func TestTelemetryMetrics(t *testing.T) {
 	tel := newTelemetry(t, TelemetryOptions{Listen: "127.0.0.1:0", Ready: func() bool { return true }})
 	tel.Start()
-	defer tel.Shutdown(context.Background())
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
 
 	code, body := get(t, plainClient(), "http://"+hostPort(tel.Addr())+"/metrics")
 	if code != http.StatusOK {
@@ -103,7 +103,7 @@ func TestTelemetryMetrics(t *testing.T) {
 func TestTelemetryUnknownPathIs404(t *testing.T) {
 	tel := newTelemetry(t, TelemetryOptions{Listen: "127.0.0.1:0", Ready: func() bool { return true }})
 	tel.Start()
-	defer tel.Shutdown(context.Background())
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
 
 	code, _ := get(t, plainClient(), "http://"+hostPort(tel.Addr())+"/nope")
 	if code != http.StatusNotFound {
@@ -114,7 +114,7 @@ func TestTelemetryUnknownPathIs404(t *testing.T) {
 func TestAPIEmptyMuxIs404(t *testing.T) {
 	api := newAPI(t, APIOptions{Listen: "127.0.0.1:0"})
 	api.Start()
-	defer api.Shutdown(context.Background())
+	t.Cleanup(func() { _ = api.Shutdown(context.Background()) })
 
 	if api.Handler() == nil {
 		t.Fatal("Handler() returned nil; later phases need the mux")
@@ -128,7 +128,7 @@ func TestAPIEmptyMuxIs404(t *testing.T) {
 func TestAPIShutdownDoesNotAffectTelemetry(t *testing.T) {
 	tel := newTelemetry(t, TelemetryOptions{Listen: "127.0.0.1:0", Ready: func() bool { return true }})
 	tel.Start()
-	defer tel.Shutdown(context.Background())
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
 	api := newAPI(t, APIOptions{Listen: "127.0.0.1:0"})
 	api.Start()
 
@@ -231,10 +231,10 @@ func TestTLSServers(t *testing.T) {
 		CertFile: certs.ServerCert, KeyFile: certs.ServerKey,
 	})
 	tel.Start()
-	defer tel.Shutdown(context.Background())
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
 	api := newAPI(t, APIOptions{Listen: "127.0.0.1:0", CertFile: certs.ServerCert, KeyFile: certs.ServerKey})
 	api.Start()
-	defer api.Shutdown(context.Background())
+	t.Cleanup(func() { _ = api.Shutdown(context.Background()) })
 
 	client := tlsClient(nil)
 	base := "https://" + hostPort(tel.Addr())
@@ -255,7 +255,7 @@ func TestAPIMTLSRequiresClientCertificate(t *testing.T) {
 		Listen: "127.0.0.1:0", CertFile: certs.ServerCert, KeyFile: certs.ServerKey, ClientCAFile: certs.CACert,
 	})
 	api.Start()
-	defer api.Shutdown(context.Background())
+	t.Cleanup(func() { _ = api.Shutdown(context.Background()) })
 
 	url := "https://" + hostPort(api.Addr()) + "/"
 

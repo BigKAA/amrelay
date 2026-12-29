@@ -58,15 +58,15 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 // printUsage writes a short usage summary.
 func printUsage(w io.Writer) {
-	fmt.Fprintf(w, "amrelay version %s\n", version)
-	fmt.Fprintf(w, "\nUsage:\n  amrelay [serve] [flags]      run the relay\n")
-	fmt.Fprintf(w, "  amrelay check-config [flags] validate the configuration and print it redacted\n")
-	fmt.Fprintf(w, "  amrelay version              print the version\n")
+	_, _ = fmt.Fprintf(w, "amrelay version %s\n", version)
+	_, _ = fmt.Fprintf(w, "\nUsage:\n  amrelay [serve] [flags]      run the relay\n")
+	_, _ = fmt.Fprintf(w, "  amrelay check-config [flags] validate the configuration and print it redacted\n")
+	_, _ = fmt.Fprintf(w, "  amrelay version              print the version\n")
 }
 
 // runVersion prints the version line.
 func runVersion(w io.Writer) int {
-	fmt.Fprintf(w, "amrelay version %s\n", version)
+	_, _ = fmt.Fprintf(w, "amrelay version %s\n", version)
 	return 0
 }
 
@@ -80,10 +80,10 @@ func runCheckConfig(args []string, stdout, stderr io.Writer) int {
 			printUsage(stdout)
 			return 0
 		}
-		fmt.Fprintf(stderr, "amrelay check-config: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "amrelay check-config: %v\n", err)
 		return 1
 	}
-	fmt.Fprint(stdout, out)
+	_, _ = fmt.Fprint(stdout, out)
 	return 0
 }
 
@@ -132,7 +132,7 @@ func runServe(ctx context.Context, args []string, stderr io.Writer) int {
 			printUsage(os.Stdout)
 			return 0
 		}
-		fmt.Fprintf(stderr, "amrelay serve: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "amrelay serve: %v\n", err)
 		return 1
 	}
 

@@ -107,7 +107,7 @@ type Keep struct {
 // IsZero hides the section in YAML when nothing is set.
 func (k Keep) IsZero() bool {
 	return k.URL == "" && k.APIKey == "" && k.APIKeyFile == "" && k.CAFile == "" &&
-		k.InsecureSkipVerify == false && k.ServerName == "" &&
+		!k.InsecureSkipVerify && k.ServerName == "" &&
 		k.ReconcileEnabled == nil && k.ReconcileInterval.IsZero()
 }
 
