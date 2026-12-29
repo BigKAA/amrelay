@@ -184,20 +184,49 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	logger.Info("api server started", "addr", api.Addr().String())
 	logger.Info("amrelay running", "mode", cfg.Mode, "targets", len(cfg.Targets))
 
-	// Wait for SIGINT/SIGTERM or context cancellation (tests).
-	<-ctx.Done()
+	// Wait for the first stop request: context cancellation (orchestrators,
+	// tests) or SIGINT/SIGTERM (operators).
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+
+	signalled := false
+	select {
+	case <-ctx.Done():
+	case sig := <-sigs:
+		signalled = true
+		_ = sig
+	}
 
 	ready.Store(false) // readiness flips at once; liveness stays up
 	logger.Info("shutdown signal received")
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
 	defer cancel()
-	if err := api.Shutdown(shutdownCtx); err != nil {
-		logger.Warn("api server shutdown", "error", err)
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		if err := api.Shutdown(shutdownCtx); err != nil {
+			logger.Warn("api server shutdown", "error", err)
+		}
+		if err := telemetry.Shutdown(shutdownCtx); err != nil {
+			logger.Warn("telemetry server shutdown", "error", err)
+		}
+	}()
+
+	// A second SIGINT/SIGTERM while the graceful shutdown is still waiting
+	// exits at once with the conventional 130 instead of draining the whole
+	// shutdown budget.
+	if signalled {
+		select {
+		case <-shutdownDone:
+		case sig := <-sigs:
+			logger.Warn("second signal received; exiting immediately", "signal", sig.String())
+			return 130
+		}
 	}
-	if err := telemetry.Shutdown(shutdownCtx); err != nil {
-		logger.Warn("telemetry server shutdown", "error", err)
-	}
+	<-shutdownDone
+
 	logger.Info("amrelay stopped")
 	return 0
 }

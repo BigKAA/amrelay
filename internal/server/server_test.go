@@ -357,7 +357,17 @@ func TestServerErrorsGoThroughSlog(t *testing.T) {
 		t.Fatalf("status = %d, want 400 for plain HTTP against TLS", resp.StatusCode)
 	}
 
-	out := capture.String()
+	// The error record is written concurrently with the 400 response; wait
+	// for it instead of racing.
+	out := ""
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		out = capture.String()
+		if strings.Contains(out, `"msg":"http server error"`) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	// The record must carry the handshake failure through the injected JSON
 	// logger; a raw standard-log line would bypass redaction.
 	if !strings.Contains(out, `"msg":"http server error"`) || !strings.Contains(out, "TLS handshake error") {

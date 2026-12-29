@@ -11,14 +11,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
 // writeTempConfig writes content into a temp file and returns its path.
-func writeTempConfig(t *testing.T, name, content string) string {
+func writeTempConfig(t *testing.T, content string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), name)
+	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
@@ -65,7 +66,7 @@ func TestHelpIsHandled(t *testing.T) {
 }
 
 func TestCheckConfigSuccessPrintsRedactedYAML(t *testing.T) {
-	path := writeTempConfig(t, "config.yaml", validConfigYAML)
+	path := writeTempConfig(t, validConfigYAML)
 	out, err := checkConfig([]string{"--config", path})
 	if err != nil {
 		t.Fatalf("checkConfig: %v", err)
@@ -92,7 +93,7 @@ func TestCheckConfigSuccessPrintsRedactedYAML(t *testing.T) {
 }
 
 func TestCheckConfigFailureListsAllProblems(t *testing.T) {
-	path := writeTempConfig(t, "config.yaml", `
+	path := writeTempConfig(t, `
 mode: mirror
 keep:
   url: not-a-url
@@ -147,7 +148,7 @@ func TestServeLifecycle(t *testing.T) {
 	telemetryPort := reservePort(t)
 	apiPort := reservePort(t)
 
-	path := writeTempConfig(t, "config.yaml", `
+	path := writeTempConfig(t, `
 mode: classic
 keep:
   url: https://keep.example.com
@@ -255,5 +256,65 @@ func TestServeHelpGoesToInjectedWriter(t *testing.T) {
 	}
 	if errOut.Len() != 0 {
 		t.Errorf("stderr = %q, want empty", errOut.String())
+	}
+}
+
+// A second SIGINT while the graceful shutdown is still waiting must exit
+// immediately with the conventional code 130 instead of draining the whole
+// shutdown budget.
+func TestServeSecondSignalExits130(t *testing.T) {
+	telemetryPort := reservePort(t)
+	apiPort := reservePort(t)
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: k
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+shutdown_timeout: 12s
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	done := make(chan int, 1)
+	go func() {
+		done <- dispatch(context.Background(), []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
+	waitHealthy(t, telemetryURL+"/healthz")
+
+	// Park an in-flight request on the API server so graceful shutdown has
+	// something to wait for: a request with incomplete headers stays active
+	// until ReadHeaderTimeout (5s) aborts it, well past the second signal.
+	parked, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(apiPort))
+	if err != nil {
+		t.Fatalf("park connection: %v", err)
+	}
+	t.Cleanup(func() { _ = parked.Close() })
+	if _, err := parked.Write([]byte("GET / HTTP/1.1\r\nHost: amrelay-test\r\n")); err != nil {
+		t.Fatalf("send partial request: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond) // let the server start reading it
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatalf("send first SIGINT: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatalf("send second SIGINT: %v", err)
+	}
+
+	select {
+	case code := <-done:
+		if code != 130 {
+			t.Fatalf("exit code = %d, want 130 after the second SIGINT", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not exit after the second SIGINT")
 	}
 }
