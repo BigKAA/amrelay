@@ -3,6 +3,8 @@
 package server
 
 import (
+	"log/slog"
+
 	"context"
 	"io"
 	"net"
@@ -284,5 +286,69 @@ func TestTLSFilesMustComeTogether(t *testing.T) {
 	}
 	if _, err := NewAPI(APIOptions{Listen: "127.0.0.1:0", CertFile: "/nonexistent/cert.pem", KeyFile: certs.ServerKey}); err == nil {
 		t.Error("api accepted an unreadable cert_file")
+	}
+}
+
+// A TLS handshake failure must reach the application logger as a structured
+// record, not fall out to the standard log on stderr bypassing redaction.
+func TestServerErrorsGoThroughSlog(t *testing.T) {
+	certs := makeTestCerts(t, t.TempDir())
+	capture := &captureWriter{}
+	logger := slog.New(slog.NewJSONHandler(capture, nil))
+
+	api := newAPI(t, APIOptions{
+		Listen:   "127.0.0.1:0",
+		CertFile: certs.ServerCert,
+		KeyFile:  certs.ServerKey,
+		Logger:   logger,
+	})
+	api.Start()
+	t.Cleanup(func() { _ = api.Shutdown(context.Background()) })
+
+	// Plain HTTP against a TLS listener makes the server log a handshake
+	// error and answer 400 ("Client sent an HTTP request to an HTTPS server").
+	resp, err := plainClient().Get("http://" + hostPort(api.Addr()) + "/")
+	if err != nil {
+		t.Fatalf("unexpected transport error: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for plain HTTP against TLS", resp.StatusCode)
+	}
+
+	out := capture.String()
+	// The record must carry the handshake failure through the injected JSON
+	// logger; a raw standard-log line would bypass redaction.
+	if !strings.Contains(out, `"msg":"http server error"`) || !strings.Contains(out, "TLS handshake error") {
+		t.Errorf("structured error record with the handshake failure is missing:\n%s", out)
+	}
+	if !strings.Contains(out, `"level":"ERROR"`) {
+		t.Errorf("error record is not at ERROR level:\n%s", out)
+	}
+	if !strings.HasPrefix(out, "{") {
+		t.Errorf("error output is not JSON produced by the injected logger:\n%s", out)
+	}
+}
+
+func TestServerErrorLogDefaultsToSlogDefault(t *testing.T) {
+	tel := newTelemetry(t, TelemetryOptions{Listen: "127.0.0.1:0", Ready: func() bool { return true }})
+	api := newAPI(t, APIOptions{Listen: "127.0.0.1:0"})
+	if tel.server.ErrorLog == nil {
+		t.Error("telemetry server has no ErrorLog; errors would go to the raw standard log")
+	}
+	if api.server.ErrorLog == nil {
+		t.Error("api server has no ErrorLog; errors would go to the raw standard log")
+	}
+}
+
+func TestIdleTimeoutIsSet(t *testing.T) {
+	tel := newTelemetry(t, TelemetryOptions{Listen: "127.0.0.1:0", Ready: func() bool { return true }})
+	api := newAPI(t, APIOptions{Listen: "127.0.0.1:0"})
+	if tel.server.IdleTimeout != 120*time.Second {
+		t.Errorf("telemetry IdleTimeout = %v, want 120s", tel.server.IdleTimeout)
+	}
+	if api.server.IdleTimeout != 120*time.Second {
+		t.Errorf("api IdleTimeout = %v, want 120s", api.server.IdleTimeout)
 	}
 }

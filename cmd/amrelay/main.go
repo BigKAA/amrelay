@@ -155,6 +155,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		Ready:    ready.Load,
 		CertFile: cfg.Telemetry.TLS.CertFile,
 		KeyFile:  cfg.Telemetry.TLS.KeyFile,
+		Logger:   logger,
 	})
 	if err != nil {
 		logger.Error("cannot start telemetry server", "error", err)
@@ -169,6 +170,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		CertFile:     cfg.API.TLS.CertFile,
 		KeyFile:      cfg.API.TLS.KeyFile,
 		ClientCAFile: cfg.API.TLS.ClientCAFile,
+		Logger:       logger,
 	})
 	if err != nil {
 		logger.Error("cannot start api server", "error", err)

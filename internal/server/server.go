@@ -13,24 +13,32 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// readHeaderTimeout bounds the time to read request headers; it protects both
-// servers from slowloris-style connections.
-const readHeaderTimeout = 5 * time.Second
+const (
+	// readHeaderTimeout bounds the time to read request headers; it protects
+	// both servers from slowloris-style connections.
+	readHeaderTimeout = 5 * time.Second
+	// idleTimeout closes keep-alive connections that go idle.
+	idleTimeout = 120 * time.Second
+)
 
 // TelemetryOptions configures the telemetry server.
 type TelemetryOptions struct {
-	Listen   string      // listen address, e.g. ":8081"
-	Ready    func() bool // readiness callback for /readyz; nil means always ready
-	CertFile string      // optional TLS certificate
-	KeyFile  string      // optional TLS key
+	Listen   string       // listen address, e.g. ":8081"
+	Ready    func() bool  // readiness callback for /readyz; nil means always ready
+	CertFile string       // optional TLS certificate
+	KeyFile  string       // optional TLS key
+	Logger   *slog.Logger // receives server errors; nil uses slog.Default()
 }
 
 // Telemetry is the independent telemetry HTTP server: /healthz, /readyz and
@@ -63,10 +71,7 @@ func NewTelemetry(opts TelemetryOptions) (*Telemetry, error) {
 	mux.Handle("GET /metrics", registryMetricsHandler(registry))
 
 	return &Telemetry{
-		server: &http.Server{
-			Handler:           mux,
-			ReadHeaderTimeout: readHeaderTimeout,
-		},
+		server:   newHTTPServer(mux, opts.Logger),
 		listener: ln,
 		registry: registry,
 	}, nil
@@ -90,10 +95,11 @@ func (t *Telemetry) Shutdown(ctx context.Context) error { return t.server.Shutdo
 
 // APIOptions configures the main API server.
 type APIOptions struct {
-	Listen       string // listen address, e.g. ":8080"
-	CertFile     string // optional TLS certificate
-	KeyFile      string // optional TLS key
-	ClientCAFile string // optional client CA enabling mTLS
+	Listen       string       // listen address, e.g. ":8080"
+	CertFile     string       // optional TLS certificate
+	KeyFile      string       // optional TLS key
+	ClientCAFile string       // optional client CA enabling mTLS
+	Logger       *slog.Logger // receives server errors; nil uses slog.Default()
 }
 
 // API is the main HTTP server. Its mux starts empty and is exposed through
@@ -121,10 +127,7 @@ func NewAPI(opts APIOptions) (*API, error) {
 
 	mux := http.NewServeMux()
 	return &API{
-		server: &http.Server{
-			Handler:           mux,
-			ReadHeaderTimeout: readHeaderTimeout,
-		},
+		server:   newHTTPServer(mux, opts.Logger),
 		listener: ln,
 		mux:      mux,
 	}, nil
@@ -143,6 +146,40 @@ func (a *API) Handler() http.Handler { return a.mux }
 
 // Shutdown gracefully stops the API server.
 func (a *API) Shutdown(ctx context.Context) error { return a.server.Shutdown(ctx) }
+
+// newHTTPServer builds the common http.Server for both listeners: bounded
+// header reads and idle timeouts, and server errors routed through the
+// application slog logger so they leave as structured, redacted records
+// instead of raw stderr lines.
+//
+// ReadTimeout and WriteTimeout are deliberately left for the phase that adds
+// real routes: long-poll style handlers need explicit per-route budgets.
+func newHTTPServer(handler http.Handler, logger *slog.Logger) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+		ErrorLog:          log.New(errorLogAdapter{logger: effectiveLogger(logger)}, "", 0),
+	}
+}
+
+// effectiveLogger falls back to slog.Default when no logger is given.
+func effectiveLogger(logger *slog.Logger) *slog.Logger {
+	if logger != nil {
+		return logger
+	}
+	return slog.Default()
+}
+
+// errorLogAdapter adapts *log.Logger writes (http.Server's ErrorLog) to slog.
+type errorLogAdapter struct {
+	logger *slog.Logger
+}
+
+func (a errorLogAdapter) Write(p []byte) (int, error) {
+	a.logger.Error("http server error", "error", strings.TrimSpace(string(p)))
+	return len(p), nil
+}
 
 // handleHealthz answers 200 for as long as the process is alive.
 func handleHealthz(w http.ResponseWriter, _ *http.Request) {
