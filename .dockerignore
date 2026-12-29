@@ -18,8 +18,12 @@ NOTICE
 
 # Build artifacts
 tmp/
+bin/
 *.test
 *.out
+
+# Stray locally built binary (same name as the module)
+/amrelay
 
 # AI / IDE
 .serena/
