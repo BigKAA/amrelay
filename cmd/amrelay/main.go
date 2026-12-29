@@ -43,10 +43,16 @@ func main() {
 // A first argument that is neither a known subcommand nor a flag is an error:
 // a typo like "chekc-config" must not silently start the relay.
 func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	run := func(args []string) int {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(ch)
+		return runServe(ctx, ch, args, stdout, stderr)
+	}
 	if len(args) > 0 {
 		switch args[0] {
 		case "serve":
-			return runServe(ctx, args[1:], stdout, stderr)
+			return run(args[1:])
 		case "check-config":
 			return runCheckConfig(args[1:], stdout, stderr)
 		case "version":
@@ -61,7 +67,7 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			return 1
 		}
 	}
-	return runServe(ctx, args, stdout, stderr)
+	return run(args)
 }
 
 // printUsage writes a short usage summary.
@@ -133,7 +139,7 @@ func loadValidatedConfig(args []string) (*config.Config, error) {
 // readiness turning true right after it is up, then the API server. On an
 // interruption signal readiness turns false at once, the API server shuts
 // down within shutdown_timeout, and telemetry stops last.
-func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdout, stderr io.Writer) int {
 	cfg, err := loadValidatedConfig(args)
 	if err != nil {
 		if isHelpRequest(err) {
@@ -185,17 +191,27 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	logger.Info("amrelay running", "mode", cfg.Mode, "targets", len(cfg.Targets))
 
 	// Wait for the first stop request: context cancellation (orchestrators,
-	// tests) or SIGINT/SIGTERM (operators).
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigs)
+	// tests) or SIGINT/SIGTERM (operators) delivered through the channel
+	// registered by dispatch.
+	sigs := signals
 
 	signalled := false
 	select {
 	case <-ctx.Done():
-	case sig := <-sigs:
+		// dispatch() cancels nothing itself, but main() wires the context
+		// through signal.NotifyContext: one SIGINT makes ctx.Done() and the
+		// signals channel ready at the same moment, and the select may wake
+		// on either side. Re-check the buffered channel without blocking so
+		// the second-signal fast exit still arms. A pure context cancellation
+		// (orchestrator, tests) finds nothing in the channel and keeps the
+		// drain-to-completion contract.
+		select {
+		case <-sigs:
+			signalled = true
+		default:
+		}
+	case <-sigs:
 		signalled = true
-		_ = sig
 	}
 
 	ready.Store(false) // readiness flips at once; liveness stays up

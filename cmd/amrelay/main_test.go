@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -316,5 +317,138 @@ telemetry:
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("serve did not exit after the second SIGINT")
+	}
+}
+
+// Regression for the first-signal delivery race: main() wires the context
+// through signal.NotifyContext, so the first SIGINT arms ctx.Done() AND lands
+// in runServe's own channel at the same time. When runServe's select woke on
+// ctx.Done() and skipped the signal case, the second-signal fast exit was
+// never armed and the process drained to exit code 0 despite Ctrl+C pressed
+// again. The loop makes that racy first delivery happen repeatedly: without
+// the re-check roughly half of the iterations return 0, so ten runs fail with
+// near certainty.
+func TestServeSignalThroughNotifyContextAlwaysExits130(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			runOneNotifyContextIteration(t)
+		})
+	}
+}
+
+func runOneNotifyContextIteration(t *testing.T) {
+	telemetryPort := reservePort(t)
+	apiPort := reservePort(t)
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: k
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+shutdown_timeout: 2s
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	// The same wiring as main(): the context cancels on the very signal that
+	// also lands in runServe's own channel.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT)
+	defer stop()
+
+	done := make(chan int, 1)
+	go func() {
+		done <- dispatch(ctx, []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
+	waitHealthy(t, telemetryURL+"/healthz")
+
+	// Park an in-flight request so the graceful wait outlasts the second
+	// signal (ReadHeaderTimeout is 5s, the shutdown budget is 2s).
+	parked, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(apiPort))
+	if err != nil {
+		t.Fatalf("park connection: %v", err)
+	}
+	t.Cleanup(func() { _ = parked.Close() })
+	if _, err := parked.Write([]byte("GET / HTTP/1.1\r\nHost: amrelay-test\r\n")); err != nil {
+		t.Fatalf("send partial request: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatalf("send first SIGINT: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatalf("send second SIGINT: %v", err)
+	}
+
+	select {
+	case code := <-done:
+		if code != 130 {
+			t.Fatalf("exit code = %d, want 130", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not exit after the second SIGINT")
+	}
+}
+
+// Deterministic regression for the first-signal delivery race: main() wires
+// the context through signal.NotifyContext, so one SIGINT makes ctx.Done()
+// and runServe's own channel ready at the same moment and the select may
+// wake on either side. The injected channel reproduces that exactly: both
+// stop sources are ready before the select runs, and the signal sits in the
+// buffered channel when the context branch wins. Without the non-blocking
+// re-check the select picks ctx.Done() about half of the time and the
+// process drains to code 0, so twenty iterations fail with near certainty.
+func TestSecondSignalArmsFastExitWhenContextCancelledToo(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			telemetryPort := reservePort(t)
+			apiPort := reservePort(t)
+			path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: k
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+shutdown_timeout: 2s
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+			// Capacity 2: both signals are queued without blocking, whichever
+			// select case runs first.
+			sigs := make(chan os.Signal, 2)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			done := make(chan int, 1)
+			go func() {
+				done <- runServe(ctx, sigs, []string{"--config", path}, io.Discard, io.Discard)
+			}()
+
+			// Both stop sources ready at once: this is the exact race.
+			cancel()
+			sigs <- syscall.SIGINT
+			sigs <- syscall.SIGINT
+
+			select {
+			case code := <-done:
+				if code != 130 {
+					t.Fatalf("exit code = %d, want 130", code)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("serve did not exit")
+			}
+		})
 	}
 }
