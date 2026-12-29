@@ -86,10 +86,13 @@ lint:
 		golangci-lint run ./...
 
 ## fmt: format code with goimports and gofmt
+# goimports is pinned to the newest version that builds with GO_IMAGE (golang 1.25);
+# @latest already requires go >= 1.26.
+GOIMPORTS_VERSION ?= v0.30.0
 fmt:
 	$(call remove_old,fmt)
 	$(DOCKER_RUN) --name $(CN)-fmt $(GO_IMAGE) \
-		sh -c 'go install golang.org/x/tools/cmd/goimports@latest && \
+		sh -c 'go install golang.org/x/tools/cmd/goimports@$(GOIMPORTS_VERSION) && \
 			goimports -w -local github.com/BigKAA/amrelay . && \
 			gofmt -w .'
 
