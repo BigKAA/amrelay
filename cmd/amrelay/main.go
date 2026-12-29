@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"sync/atomic"
 	"syscall"
 
@@ -38,7 +39,9 @@ func main() {
 }
 
 // dispatch routes to a subcommand. serve is the default when the first
-// argument is not a known subcommand, so plain "amrelay --config ..." serves.
+// argument starts with "-" (flags), so plain "amrelay --config ..." serves.
+// A first argument that is neither a known subcommand nor a flag is an error:
+// a typo like "chekc-config" must not silently start the relay.
 func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
@@ -51,6 +54,11 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		case "help", "-h", "--help":
 			printUsage(stdout)
 			return 0
+		}
+		if !strings.HasPrefix(args[0], "-") {
+			_, _ = fmt.Fprintf(stderr, "unknown command %q\n", args[0])
+			printUsage(stderr)
+			return 1
 		}
 	}
 	return runServe(ctx, args, stderr)

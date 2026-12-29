@@ -226,3 +226,20 @@ func assertStatus(t *testing.T, url string, want int) {
 	}
 	t.Fatalf("%s never returned status %d", url, want)
 }
+
+func TestUnknownSubcommandIsRejected(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := dispatch(context.Background(), []string{"chekc-config"}, &out, &errOut)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 for a typo in the subcommand", code)
+	}
+	if !strings.Contains(errOut.String(), `unknown command "chekc-config"`) {
+		t.Errorf("stderr %q does not name the unknown command", errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "serve") {
+		t.Errorf("stderr %q does not show usage", errOut.String())
+	}
+	if out.Len() != 0 {
+		t.Errorf("stdout = %q, want empty", out.String())
+	}
+}
