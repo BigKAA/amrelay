@@ -479,3 +479,35 @@ func TestValidateDuplicateBasicUsers(t *testing.T) {
 		t.Fatalf("distinct usernames rejected: %v", err)
 	}
 }
+
+func TestValidateListenAddressNormalization(t *testing.T) {
+	// Different spellings of the same "any host + port" must still conflict.
+	conflicts := [][2]string{
+		{":8080", ":8080"},
+		{":8080", "0.0.0.0:8080"},
+		{":8080", "[::]:8080"},
+		{"0.0.0.0:8080", "[::]:8080"},
+		{"127.0.0.1:8080", "127.0.0.1:8080"},
+	}
+	for _, pair := range conflicts {
+		cfg := validConfig(t)
+		cfg.API.Listen, cfg.Telemetry.Listen = pair[0], pair[1]
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "must be different") {
+			t.Errorf("listen pair %v must conflict, got %v", pair, err)
+		}
+	}
+
+	// Genuinely different endpoints must be accepted.
+	distinct := [][2]string{
+		{":8080", ":8081"},
+		{"127.0.0.1:8080", "0.0.0.0:8080"}, // loopback vs any: bind order decides
+		{"[::1]:8080", ":8080"},
+	}
+	for _, pair := range distinct {
+		cfg := validConfig(t)
+		cfg.API.Listen, cfg.Telemetry.Listen = pair[0], pair[1]
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("listen pair %v must be accepted, got %v", pair, err)
+		}
+	}
+}

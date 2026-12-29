@@ -4,6 +4,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
@@ -132,8 +133,8 @@ func (c *Config) serverProblems() []string {
 	if c.Telemetry.Listen == "" {
 		p = append(p, "telemetry.listen must not be empty")
 	}
-	if c.API.Listen != "" && c.API.Listen == c.Telemetry.Listen {
-		p = append(p, fmt.Sprintf("api.listen and telemetry.listen must be different, both are %q", c.API.Listen))
+	if c.API.Listen != "" && c.Telemetry.Listen != "" && listenAddressesConflict(c.API.Listen, c.Telemetry.Listen) {
+		p = append(p, fmt.Sprintf("api.listen and telemetry.listen must be different, both bind %q and %q", c.API.Listen, c.Telemetry.Listen))
 	}
 
 	if !positive(c.Telemetry.RefreshInterval) {
@@ -278,6 +279,30 @@ func labelProblem(where string, labels map[string]string) string {
 // credentialsInURLProblem explains why URLs with embedded userinfo are
 // rejected: credentials in a URL leak into status output and logs.
 const credentialsInURLProblem = "credentials in URL are not allowed, use the username/password or api_key fields"
+
+// listenAddressesConflict reports whether the two listen addresses bind the
+// same effective endpoint. An empty host, 0.0.0.0, :: and [::] all mean the
+// "any" host, so :8080 and 0.0.0.0:8080 are a conflict even though the
+// strings differ.
+func listenAddressesConflict(a, b string) bool {
+	ha, pa := splitListen(a)
+	hb, pb := splitListen(b)
+	return pa == pb && ha == hb
+}
+
+// splitListen splits a listen address into a normalized host and a port.
+// Addresses without a parseable host:port shape compare as raw strings.
+func splitListen(addr string) (host, port string) {
+	h, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr, ""
+	}
+	switch h {
+	case "", "0.0.0.0", "::":
+		h = "*"
+	}
+	return h, p
+}
 
 // validHTTPURL reports whether s parses as an absolute http(s) URL with a host.
 func validHTTPURL(s string) bool {
