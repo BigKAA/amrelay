@@ -163,6 +163,75 @@ func TestOverrideCollapseThroughPoller(t *testing.T) {
 	waitStatus(t, p, "billing", func(s Status) bool { return s.Firing == 2 })
 }
 
+// TestOverrideCollapseSurvivorResendThroughPoller pins the collapse
+// resolution end to end through the Events callback: when exactly one of the
+// two collapsed twins disappears, the tracker must not emit a resolved event
+// for the shared relayed fingerprint - Keep deduplicates by it and would
+// mark the surviving alert resolved while it still fires. The batch carries
+// the survivor's firing event instead, with the final labels, the relayed
+// fingerprint and the source fields.
+func TestOverrideCollapseSurvivorResendThroughPoller(t *testing.T) {
+	stub := newStubAM(t)
+	stub.setScript(
+		scriptStep{alerts: []alertmanager.Alert{collapseAlert("fp-a", "am-a"), collapseAlert("fp-b", "am-b")}}, // poll 1: both twins appear
+		scriptStep{alerts: []alertmanager.Alert{collapseAlert("fp-b", "am-b")}},                                // poll 2: only B, first missing poll of A
+		scriptStep{alerts: []alertmanager.Alert{collapseAlert("fp-b", "am-b")}},                                // poll 3: A resolves -> re-send of B
+	)
+	rec := &eventRecorder{}
+	target := testTarget("billing", 15*time.Millisecond, stub.url())
+	cfg := testConfig(state.ModeClassic, 2, target)
+	cfg.Labels = map[string]string{"team": "cfg-team"} // override (the default policy)
+	p, err := New(Options{Config: cfg, Events: rec.callback})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	stop := runPoller(t, p)
+	defer stop()
+
+	batches := rec.waitBatches(t, 2)
+	if len(batches) > 2 {
+		t.Fatalf("got %d batches, want exactly two (firing pair, survivor re-send): %+v", len(batches), batches)
+	}
+
+	first := batches[0].events
+	if len(first) != 2 {
+		t.Fatalf("first batch = %+v, want two firing events", first)
+	}
+	seenKeys := map[string]bool{}
+	for _, e := range first {
+		if e.Status != state.StatusFiring || (e.Alert.Key() != "fp-a" && e.Alert.Key() != "fp-b") {
+			t.Errorf("first batch event = %+v, want firing events keyed fp-a and fp-b", e)
+		}
+		seenKeys[e.Alert.Key()] = true
+	}
+	if !seenKeys["fp-a"] || !seenKeys["fp-b"] {
+		t.Fatalf("first batch keys = %v, want fp-a and fp-b", seenKeys)
+	}
+
+	second := batches[1].events
+	if len(second) != 1 {
+		t.Fatalf("second batch = %+v, want exactly one event: the survivor re-send, no resolved event", second)
+	}
+	e := second[0]
+	if e.Status != state.StatusFiring {
+		t.Errorf("second batch status = %q, want firing: a resolved event for the shared fingerprint must never be emitted", e.Status)
+	}
+	if e.Alert.Key() != "fp-b" {
+		t.Errorf("second batch key = %q, want the surviving fp-b", e.Alert.Key())
+	}
+	wantFinal := map[string]string{"alertname": "DiskFull", "team": "cfg-team"}
+	if !maps.Equal(e.Alert.Labels, wantFinal) {
+		t.Errorf("second batch labels = %v, want the collapsed %v", e.Alert.Labels, wantFinal)
+	}
+	if wantRelayed := labels.Fingerprint("billing", wantFinal); e.Alert.Fingerprint != wantRelayed {
+		t.Errorf("second batch fingerprint = %s, want the shared relayed %s", e.Alert.Fingerprint, wantRelayed)
+	}
+	if e.Alert.SourceFingerprint != "fp-b" {
+		t.Errorf("second batch source fingerprint = %q, want fp-b", e.Alert.SourceFingerprint)
+	}
+	waitStatus(t, p, "billing", func(s Status) bool { return s.Firing == 1 })
+}
+
 // TestPerTargetLabelIsolation pins that the labels of one target never reach
 // another: two targets relaying the same alert carry their own labels only.
 func TestPerTargetLabelIsolation(t *testing.T) {

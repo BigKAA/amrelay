@@ -6,7 +6,10 @@
 // firing or, in fork mode when status.silencedBy is not empty, suppressed;
 // status.state and inhibition never change the classification. In classic
 // mode silences are ignored and every alert stays firing. An alert absent
-// from resolve_after consecutive successful polls is resolved; failed polls
+// from resolve_after consecutive successful polls is resolved, unless a
+// present twin shares its relayed fingerprint (the override conflict policy
+// of the configured labels collapses twins onto one fingerprint), in which
+// case the survivor is re-sent so Keep keeps showing the alert; failed polls
 // never reach the tracker, so failures need no counting here. Appearance,
 // status change and content change (labels, annotations, startsAt,
 // generatorURL - endsAt is excluded because Alertmanager rewrites it on
@@ -115,11 +118,24 @@ func NewTracker(opts Options) (*Tracker, error) {
 }
 
 // Apply feeds one successful poll and returns the events of this cycle as
-// one batch: present-alert events in poll order first, then resolved events
-// sorted by key. It returns nil when nothing changed.
+// one batch: present-alert events in poll order first, then the events of
+// the resolution phase sorted by key. It returns nil when nothing changed.
+//
+// The resolution phase normally emits one resolved event per absent alert
+// that reached ResolveAfter. An alert decorated by the labels merger can
+// share its relayed fingerprint with a present twin (two Alertmanager alerts
+// that the override policy collapsed into one final label set): Keep
+// deduplicates by the fingerprint, so a resolved event would mark the alert
+// resolved while the twin still fires and nothing would re-send it. In that
+// case the tracker emits no resolved event and re-sends the surviving twin
+// with its current status and alert instead - unless the survivor already
+// produced an event in this cycle, then nothing extra is emitted. Raw
+// undecorated alerts are unaffected: Alertmanager fingerprints are unique
+// per label set, so no present entry shares one.
 //
 // Apply runs in O(number of polled alerts) plus one pass over the tracked
-// entries; no nested loops per polled alert.
+// entries; no nested loops per polled alert. The survivor lookup is built
+// once, lazily on the first resolution of the cycle.
 func (t *Tracker) Apply(poll Poll) []Event {
 	now := poll.Time
 	if now.IsZero() {
@@ -128,11 +144,16 @@ func (t *Tracker) Apply(poll Poll) []Event {
 
 	events := make([]Event, 0, len(poll.Alerts))
 	present := make(map[string]struct{}, len(poll.Alerts))
-	// emitted holds the keys that already produced an event in this poll;
-	// only Refresh polls need it, to avoid double-emitting.
+	// emitted holds the keys that already produced an event in this poll; it
+	// is built lazily on the first emission. The refresh re-send uses it to
+	// avoid double-emitting, and the resolution phase uses it so a step-1
+	// event and a survivor re-send never double-emit for the same key.
 	var emitted map[string]struct{}
-	if poll.Refresh {
-		emitted = make(map[string]struct{}, len(poll.Alerts))
+	noteEmitted := func(key string) {
+		if emitted == nil {
+			emitted = make(map[string]struct{}, len(poll.Alerts))
+		}
+		emitted[key] = struct{}{}
 	}
 
 	for _, alert := range poll.Alerts {
@@ -144,9 +165,7 @@ func (t *Tracker) Apply(poll Poll) []Event {
 		if !known {
 			t.entries[key] = &entry{alert: alert, status: status}
 			events = append(events, Event{Status: status, Alert: alert, DetectedAt: now})
-			if emitted != nil {
-				emitted[key] = struct{}{}
-			}
+			noteEmitted(key)
 			continue
 		}
 
@@ -156,19 +175,15 @@ func (t *Tracker) Apply(poll Poll) []Event {
 			// A status change; a simultaneous content change is covered by
 			// this same single event.
 			events = append(events, Event{Status: status, Alert: alert, DetectedAt: now})
-			if emitted != nil {
-				emitted[key] = struct{}{}
-			}
+			noteEmitted(key)
 		case !e.alert.SameContent(alert):
 			events = append(events, Event{Status: status, Alert: alert, DetectedAt: now})
-			if emitted != nil {
-				emitted[key] = struct{}{}
-			}
+			noteEmitted(key)
 		default:
 			if poll.Refresh {
 				if _, done := emitted[key]; !done {
 					events = append(events, Event{Status: e.status, Alert: alert, DetectedAt: now})
-					emitted[key] = struct{}{}
+					noteEmitted(key)
 				}
 			}
 		}
@@ -179,12 +194,18 @@ func (t *Tracker) Apply(poll Poll) []Event {
 	}
 
 	// Absent alerts: count the miss and resolve when the threshold is
-	// reached; alerts still in the countdown emit nothing.
-	type resolvedEvent struct {
+	// reached; alerts still in the countdown emit nothing. A resolving entry
+	// whose relayed fingerprint is shared with a present twin is replaced by
+	// a re-send of the survivor (see the doc comment). Resolved events and
+	// survivor re-sends share one buffer sorted by key: their keys are
+	// disjoint (absent versus present entries), so the order is total and
+	// deterministic.
+	type deferredEvent struct {
 		key   string
 		event Event
 	}
-	var resolved []resolvedEvent
+	var deferred []deferredEvent
+	var survivorByFingerprint map[string]string
 	for key, e := range t.entries {
 		if _, ok := present[key]; ok {
 			continue
@@ -193,23 +214,61 @@ func (t *Tracker) Apply(poll Poll) []Event {
 		if e.missing < t.resolveAfter {
 			continue
 		}
+		if e.alert.Fingerprint != "" {
+			if survivorByFingerprint == nil {
+				survivorByFingerprint = presentByRelayedFingerprint(t.entries, present)
+			}
+			if sKey, shared := survivorByFingerprint[e.alert.Fingerprint]; shared {
+				if _, done := emitted[sKey]; !done {
+					s := t.entries[sKey]
+					deferred = append(deferred, deferredEvent{
+						key:   sKey,
+						event: Event{Status: s.status, Alert: s.alert, DetectedAt: now},
+					})
+					noteEmitted(sKey)
+				}
+				delete(t.entries, key)
+				continue
+			}
+		}
 		alert := e.alert
 		alert.EndsAt = now
-		resolved = append(resolved, resolvedEvent{
+		deferred = append(deferred, deferredEvent{
 			key:   key,
 			event: Event{Status: StatusResolved, Alert: alert, DetectedAt: now},
 		})
 		delete(t.entries, key)
 	}
-	sort.Slice(resolved, func(i, j int) bool { return resolved[i].key < resolved[j].key })
-	for _, r := range resolved {
-		events = append(events, r.event)
+	sort.Slice(deferred, func(i, j int) bool { return deferred[i].key < deferred[j].key })
+	for _, d := range deferred {
+		events = append(events, d.event)
 	}
 
 	if len(events) == 0 {
 		return nil
 	}
 	return events
+}
+
+// presentByRelayedFingerprint maps the relayed fingerprint of every present
+// entry to the smallest such entry key, so the survivor is chosen
+// deterministically when several present entries share one fingerprint. It
+// is built once per Apply cycle on the first resolution. Entries with an
+// empty relayed fingerprint are skipped: raw alerts with a hand-made empty
+// fingerprint are distinct alerts even when the field matches, and raw alert
+// resolution must stay unchanged.
+func presentByRelayedFingerprint(entries map[string]*entry, present map[string]struct{}) map[string]string {
+	owners := make(map[string]string, len(present))
+	for key := range present {
+		fp := entries[key].alert.Fingerprint
+		if fp == "" {
+			continue
+		}
+		if prev, ok := owners[fp]; !ok || key < prev {
+			owners[fp] = key
+		}
+	}
+	return owners
 }
 
 // classify maps an alert to its relayed status: suppressed only in fork mode
