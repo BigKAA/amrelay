@@ -58,7 +58,9 @@ type Event struct {
 type Poll struct {
 	// Time is the poll time; zero means now (Options.Now or time.Now).
 	Time time.Time
-	// Alerts is the union over the successful URLs, in response order.
+	// Alerts is the union over the successful URLs, in configured URL order
+	// (the client's union order, not the order in which the responses
+	// arrived).
 	Alerts []alertmanager.Alert
 	// Refresh marks a periodic re-send: every alert present in this poll is
 	// re-emitted with its current status, so Keep updates lastReceived.
