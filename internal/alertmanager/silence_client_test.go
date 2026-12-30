@@ -83,6 +83,12 @@ func (s *silenceStub) lastPath() string {
 	return s.path
 }
 
+func (s *silenceStub) lastQuery() url.Values {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.query
+}
+
 func (s *silenceStub) lastHeader() http.Header {
 	s.mu.Lock()
 	defer s.mu.Unlock()
