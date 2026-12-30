@@ -14,15 +14,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern for secrets, a separate `targets_file` and strict unknown-key rejection
 - `amrelay check-config` validates the configuration and prints the effective one
   with every secret replaced by `<redacted>`
-- Alertmanager API v2 client (`internal/alertmanager`) polling every URL of a
-  target in parallel with HA cluster union semantics: an alert counts as
-  present when at least one URL reports it, a silence reported by any URL wins
-  over the active variant, and a fully unreachable target yields `ErrAllDown`
-  with per-URL errors so alert states are kept instead of falsely resolved
-- Per-target authentication for the alerts poll (basic auth, bearer token,
-  custom headers that may deliberately override `Authorization`), TLS via
-  `ca_file`, `insecure_skip_verify` and `server_name`, the per request
-  `timeout` and the `filter` query parameter
 - Two independent HTTP servers: the API server on `api.listen` (default `:8080`)
   and the telemetry server on `telemetry.listen` (default `:8081`) with
   `/metrics`, `/healthz` and `/readyz`
@@ -34,6 +25,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `static` with a non-root user
 - GitHub Actions CI (lint, race tests, multi-arch image build without
   publication) and Makefile targets that run every Go task in Docker
+- Polling of every configured Alertmanager: one goroutine per target requests
+  `GET /api/v2/alerts` every `poll_interval` (default 30 s, per target
+  overridable) with per-target basic or bearer authentication, custom headers,
+  TLS (`ca_file`, `insecure_skip_verify`, `server_name`), request `timeout`
+  (default 10 s) and the `filter` matchers parameter
+- HA cluster support: all URLs of a target are polled in parallel and merged. An
+  alert counts as present when at least one URL reports it; when every URL is
+  unreachable the alert state stays untouched and no `resolved` event is
+  produced
+- Per-target alert state machine: new alerts become `firing`, in `fork` mode an
+  alert under a silence becomes `suppressed`, an alert missing from
+  `resolve_after` consecutive polls (default 2) becomes `resolved`; events are
+  produced on appearance, status change and content change (`endsAt` is ignored
+  because Alertmanager rewrites it on every send)
+- Periodic re-send of the current alert state every `refresh_interval` (0, off,
+  by default)
+- Metrics `amrelay_poll_total{target,result}`, `amrelay_poll_duration_seconds`
+  and `amrelay_up{target}` on `/metrics`
+- `make test-integration` and the CI job `Integration (alertmanager)` that run
+  the client against a real `prom/alertmanager` container
+
+### Fixed
+
+- `make -C <directory> ...` mounted the caller's working directory instead of the
+  repository
+- A second SIGINT/SIGTERM could be lost when the first signal reached the
+  process through two signal sinks at once; the process then exited with code 0
+  after a full graceful shutdown instead of 130
+- A poll cancelled by the shutdown was recorded as a target outage (`amrelay_up`
+  dropped to 0 and a `target is down` warning was logged)
 
 ### Security
 
@@ -41,3 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   credentials that may appear in a URL
 - Log records redact every configured secret before serialization, including
   JSON-escaped and overlapping values
+- A target may use either basic authentication or a bearer token, never both
+- Bearer tokens with characters that are not allowed in an HTTP header value are
+  rejected at startup, so a malformed token cannot reach error texts that the
+  status endpoints publish without authentication
+- Alertmanager responses are capped at 32 MiB and redirects are not followed;
+  error messages never include response bodies
