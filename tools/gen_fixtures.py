@@ -21,7 +21,11 @@ PrometheusProvider._format_alert, and writes one JSON document:
           "name": <AlertDto attribute name>,
           "alias": <only present when the model sets one>,
           "default": <null when the runtime attribute can be None, otherwise
-                      {"kind": "always-set" | <type name>, "value": ...}>
+                      {"kind": "always-set" | <type name>, "value": ...}>,
+          "raw_string_ok": <true when the declared type validates the raw
+                            string "qa"; false when it does not and the
+                            runtime attribute cannot be None; null when it
+                            does not and the runtime attribute CAN be None>
         }
       ],
       "cases": [
@@ -38,6 +42,28 @@ PrometheusProvider._format_alert, and writes one JSON document:
 Case inputs use the per-alert status STRING "firing" on purpose: the
 formatter pops the status key and the Alertmanager API v2 status OBJECT
 would end up unmapped in the DTO payload.
+
+raw_string_ok records whether a top-level label value of that name could
+survive the generic endpoint's pydantic validation. The endpoint parses
+every payload entry into AlertDto, and the fork's setattr loop writes raw
+label values into declared fields WITHOUT validation, so the endpoint's
+parse is the only check a colliding label value ever passes. The marker
+validates the declared TYPE only, through a one-field probe model
+(pydantic.create_model plus parse_obj), deliberately not through the
+field's own or the model's validators: those are fork-internal behavior
+the relay cannot reproduce. The three states:
+
+  - true:  "qa" validates through the field's outer type; a label of this
+    name may legally reach the endpoint as a top-level key (as long as the
+    name is not suppressed by one of the builder sets).
+  - false: "qa" fails validation AND the field's default marker is not null
+    (the attribute cannot be None, so the fork's setattr loop never writes
+    labels into it; the marker still pins the type fact).
+  - null:  "qa" fails validation AND the field's default marker is null
+    (the attribute can be None, so the fork WOULD write a raw label value
+    into it): exactly the deliberate-divergence class of url and
+    description_format. amrelay must suppress such a field, and null marks
+    "not raw-string-safe, safe only through suppression".
 
 Cases whose output carries random values (no alertname and no UUID id -> a
 random uuid4 for id, name and description) are kept and marked with
@@ -319,6 +345,18 @@ CASES = [
                       "description_format": "qa-format-value"}),
         [],
     ),
+    (
+        # incident is an unsuppressed declared string field: the fork's
+        # setattr loop writes the raw label value into the declared field
+        # (the attribute exists and is None) and amrelay emits the same key
+        # as a top-level extra, so both agree on "incident". raw_string_ok
+        # for the incident field pins that the endpoint's pydantic
+        # validation accepts this.
+        "label-collision-incident",
+        alert(labels={"alertname": "CollisionIncident",
+                      "incident": "qa-incident-value"}),
+        [],
+    ),
 ]
 
 
@@ -345,12 +383,39 @@ def default_marker(default):
     return {"kind": type(default).__name__, "value": jsonable(default)}
 
 
-def field_entry(name, alias, default):
-    """One dto_fields entry: name, optional alias, default marker."""
+# The raw string the raw_string_ok probe validates through every field's
+# outer type (see the module docstring for the decision).
+RAW_STRING_PROBE_VALUE = "qa"
+
+
+def raw_string_ok_marker(field_type, default_is_none):
+    """Render the raw_string_ok marker for one AlertDto field type.
+
+    See the module docstring for the decision and the three states. The
+    probe validates the raw string through the declared type only, on a
+    one-field model, so the field's own and the model's validators (fork
+    internals the relay cannot reproduce) never influence the marker.
+    """
+    import pydantic
+
+    probe = pydantic.create_model("RawStringProbe", value=(field_type, ...))
+    try:
+        if hasattr(probe, "model_validate"):  # pydantic v2
+            probe.model_validate({"value": RAW_STRING_PROBE_VALUE})
+        else:  # pydantic v1
+            probe.parse_obj({"value": RAW_STRING_PROBE_VALUE})
+        return True
+    except pydantic.ValidationError:
+        return None if default_is_none else False
+
+
+def field_entry(name, alias, default, raw_string_ok):
+    """One dto_fields entry: name, optional alias, default marker, raw_string_ok."""
     entry = {"name": name}
     if alias and alias != name:
         entry["alias"] = alias
     entry["default"] = default
+    entry["raw_string_ok"] = raw_string_ok
     return entry
 
 
@@ -358,11 +423,12 @@ def dto_fields_section(alert_dto_cls):
     """Describe every AlertDto model field for the Go reserved-set derivation.
 
     Each entry carries the attribute name, the alias when the model sets one,
-    and the default rendered as a JSON-able marker: null when the runtime
+    the default rendered as a JSON-able marker: null when the runtime
     attribute can be None (the fork's setattr loop overwrites it), and any
     non-null marker when it cannot - {"kind": "always-set", "value": null}
     for a field without a static default (required or default_factory) and
-    {"kind": <type name>, "value": <json-able>} otherwise.
+    {"kind": <type name>, "value": <json-able>} otherwise - and the
+    raw_string_ok marker (see the module docstring).
     """
     model_fields = getattr(alert_dto_cls, "model_fields", None)
     entries = []
@@ -373,17 +439,25 @@ def dto_fields_section(alert_dto_cls):
             default = info.default
             if default is PydanticUndefined:
                 default = {"kind": "always-set", "value": None}
+                default_is_none = False
             else:
                 default = default_marker(default)
-            entries.append(field_entry(name, info.alias, default))
+                default_is_none = default is None
+            entries.append(field_entry(
+                name, info.alias, default,
+                raw_string_ok_marker(info.annotation, default_is_none)))
         return entries
     # pydantic v1: the field dict is __fields__, aliases always materialize.
     for name, field in alert_dto_cls.__fields__.items():
         if field.required:
             default = {"kind": "always-set", "value": None}
+            default_is_none = False
         else:
             default = default_marker(field.default)
-        entries.append(field_entry(name, field.alias, default))
+            default_is_none = default is None
+        entries.append(field_entry(
+            name, field.alias, default,
+            raw_string_ok_marker(field.outer_type_, default_is_none)))
     return entries
 
 

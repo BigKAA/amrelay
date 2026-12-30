@@ -3,207 +3,246 @@
   "dto_fields": [
     {
       "name": "id",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "name",
       "default": {
         "kind": "always-set",
         "value": null
-      }
+      },
+      "raw_string_ok": true
     },
     {
       "name": "status",
       "default": {
         "kind": "always-set",
         "value": null
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "severity",
       "default": {
         "kind": "always-set",
         "value": null
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "lastReceived",
       "default": {
         "kind": "always-set",
         "value": null
-      }
+      },
+      "raw_string_ok": true
     },
     {
       "name": "firingStartTime",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "firingStartTimeSinceLastResolved",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "firingCounter",
       "default": {
         "kind": "int",
         "value": 0
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "unresolvedCounter",
       "default": {
         "kind": "int",
         "value": 0
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "environment",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "isFullDuplicate",
       "default": {
         "kind": "bool",
         "value": false
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "isPartialDuplicate",
       "default": {
         "kind": "bool",
         "value": false
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "duplicateReason",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "service",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "source",
       "default": {
         "kind": "list",
         "value": []
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "apiKeyRef",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "message",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "description",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "description_format",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "pushed",
       "default": {
         "kind": "bool",
         "value": false
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "event_id",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "url",
-      "default": null
+      "default": null,
+      "raw_string_ok": null
     },
     {
       "name": "imageUrl",
-      "default": null
+      "default": null,
+      "raw_string_ok": null
     },
     {
       "name": "labels",
       "default": {
         "kind": "dict",
         "value": {}
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "sourceLabels",
-      "default": null
+      "default": null,
+      "raw_string_ok": null
     },
     {
       "name": "sourceFingerprint",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "fingerprint",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "deleted",
       "default": {
         "kind": "bool",
         "value": false
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "dismissUntil",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "dismissed",
       "default": {
         "kind": "bool",
         "value": false
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "assignee",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "providerId",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "providerType",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "note",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "startedAt",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     },
     {
       "name": "isNoisy",
       "default": {
         "kind": "bool",
         "value": false
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "comments_count",
       "default": {
         "kind": "int",
         "value": 0
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "enriched_fields",
       "default": {
         "kind": "list",
         "value": []
-      }
+      },
+      "raw_string_ok": false
     },
     {
       "name": "incident",
-      "default": null
+      "default": null,
+      "raw_string_ok": true
     }
   ],
   "cases": [
@@ -228,7 +267,7 @@
         "name": "PlainAlert",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.722Z",
+        "lastReceived": "2026-12-30T15:22:50.572Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -272,16 +311,16 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "2026-03-01T11:00:00Z",
-        "annotations": {
-          "summary": "cpu above 90%"
-        },
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "2026-03-01T11:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {
+          "summary": "cpu above 90%"
+        },
         "alertname": "PlainAlert",
         "instance": "web-1",
         "value": "",
@@ -310,7 +349,7 @@
         "name": "BillingDown",
         "status": "firing",
         "severity": "critical",
-        "lastReceived": "2026-12-30T14:49:35.722Z",
+        "lastReceived": "2026-12-30T15:22:50.572Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -356,16 +395,16 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {
-          "summary": "billing is down"
-        },
-        "generatorURL": "http://am.example:9093/graph?g0.expr=billing",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=billing"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=billing",
+        "annotations": {
+          "summary": "billing is down"
+        },
         "alertname": "BillingDown",
         "value": "",
         "instance": "",
@@ -393,7 +432,7 @@
         "name": "EnvAlert",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.722Z",
+        "lastReceived": "2026-12-30T15:22:50.572Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -436,16 +475,16 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {
-          "summary": "env alert"
-        },
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {
+          "summary": "env alert"
+        },
         "alertname": "EnvAlert",
         "value": "",
         "instance": "",
@@ -475,7 +514,7 @@
         "name": "Annotated",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.723Z",
+        "lastReceived": "2026-12-30T15:22:50.572Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -517,18 +556,18 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {
-          "summary": "short summary",
-          "runbook_url": "https://runbooks.example/annotated",
-          "team_note": "check the dashboards"
-        },
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {
+          "summary": "short summary",
+          "runbook_url": "https://runbooks.example/annotated",
+          "team_note": "check the dashboards"
+        },
         "alertname": "Annotated",
         "value": "",
         "instance": "",
@@ -553,7 +592,7 @@
         "name": "Naked",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.723Z",
+        "lastReceived": "2026-12-30T15:22:50.572Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -597,14 +636,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "2026-03-01T12:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "2026-03-01T12:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "Naked",
         "instance": "host-1",
         "value": "",
@@ -637,7 +676,7 @@
         "name": "WithExtras",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.723Z",
+        "lastReceived": "2026-12-30T15:22:50.572Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -678,12 +717,12 @@
         "comments_count": 0,
         "enriched_fields": [],
         "incident": null,
-        "unknown_field": "surprise",
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {
-          "summary": "with extras"
-        },
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "receivers": [
+          {
+            "name": "slack"
+          }
+        ],
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
@@ -695,12 +734,12 @@
           ],
           "unknown_field": "surprise"
         },
-        "receivers": [
-          {
-            "name": "slack"
-          }
-        ],
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {
+          "summary": "with extras"
+        },
+        "unknown_field": "surprise",
         "alertname": "WithExtras",
         "value": "",
         "instance": "",
@@ -725,7 +764,7 @@
         "name": "WarnAlert",
         "status": "firing",
         "severity": "warning",
-        "lastReceived": "2026-12-30T14:49:35.723Z",
+        "lastReceived": "2026-12-30T15:22:50.572Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -769,14 +808,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "WarnAlert",
         "value": "",
         "instance": "",
@@ -801,7 +840,7 @@
         "name": "InfoAlert",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.723Z",
+        "lastReceived": "2026-12-30T15:22:50.572Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -845,14 +884,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "InfoAlert",
         "value": "",
         "instance": "",
@@ -877,7 +916,7 @@
         "name": "LowAlert",
         "status": "firing",
         "severity": "low",
-        "lastReceived": "2026-12-30T14:49:35.723Z",
+        "lastReceived": "2026-12-30T15:22:50.573Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -921,14 +960,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "LowAlert",
         "value": "",
         "instance": "",
@@ -953,7 +992,7 @@
         "name": "HighAlert",
         "status": "firing",
         "severity": "high",
-        "lastReceived": "2026-12-30T14:49:35.723Z",
+        "lastReceived": "2026-12-30T15:22:50.573Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -997,14 +1036,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "HighAlert",
         "value": "",
         "instance": "",
@@ -1029,7 +1068,7 @@
         "name": "ErrorAlert",
         "status": "firing",
         "severity": "high",
-        "lastReceived": "2026-12-30T14:49:35.723Z",
+        "lastReceived": "2026-12-30T15:22:50.573Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1073,14 +1112,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "ErrorAlert",
         "value": "",
         "instance": "",
@@ -1105,7 +1144,7 @@
         "name": "UnknownSevAlert",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.724Z",
+        "lastReceived": "2026-12-30T15:22:50.573Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1149,14 +1188,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "UnknownSevAlert",
         "value": "",
         "instance": "",
@@ -1177,7 +1216,7 @@
         "name": "NoTimes",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.724Z",
+        "lastReceived": "2026-12-30T15:22:50.573Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1218,8 +1257,8 @@
         "comments_count": 0,
         "enriched_fields": [],
         "incident": null,
-        "annotations": {},
         "payload": {},
+        "annotations": {},
         "alertname": "NoTimes",
         "value": "",
         "instance": "",
@@ -1241,7 +1280,7 @@
         "name": "StartedOnly",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.724Z",
+        "lastReceived": "2026-12-30T15:22:50.573Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1282,11 +1321,11 @@
         "comments_count": 0,
         "enriched_fields": [],
         "incident": null,
-        "annotations": {},
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "annotations": {},
         "alertname": "StartedOnly",
         "value": "",
         "instance": "",
@@ -1308,7 +1347,7 @@
         "name": "GeneratorOnly",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.724Z",
+        "lastReceived": "2026-12-30T15:22:50.573Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1349,11 +1388,11 @@
         "comments_count": 0,
         "enriched_fields": [],
         "incident": null,
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "GeneratorOnly",
         "value": "",
         "instance": "",
@@ -1382,7 +1421,7 @@
         "name": "MixedCase",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.724Z",
+        "lastReceived": "2026-12-30T15:22:50.573Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1428,16 +1467,16 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {
-          "summary": "capital summary"
-        },
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {
+          "summary": "capital summary"
+        },
         "alertname": "MixedCase",
         "team": "platform",
         "instance": "host-7",
@@ -1465,7 +1504,7 @@
         "name": "CommonLabels",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.724Z",
+        "lastReceived": "2026-12-30T15:22:50.573Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1513,14 +1552,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "CommonLabels",
         "instance": "i-1",
         "job": "my-job",
@@ -1540,11 +1579,11 @@
         }
       },
       "output": {
-        "id": "90c1dc46-ae3b-4e19-b247-160398d45724",
-        "name": "90c1dc46-ae3b-4e19-b247-160398d45724",
+        "id": "189ecfd7-88b9-44c9-97c9-98fa6947ffa8",
+        "name": "189ecfd7-88b9-44c9-97c9-98fa6947ffa8",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.724Z",
+        "lastReceived": "2026-12-30T15:22:50.574Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1559,7 +1598,7 @@
         ],
         "apiKeyRef": null,
         "message": null,
-        "description": "90c1dc46-ae3b-4e19-b247-160398d45724",
+        "description": "189ecfd7-88b9-44c9-97c9-98fa6947ffa8",
         "description_format": null,
         "pushed": false,
         "event_id": null,
@@ -1586,14 +1625,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "value": "",
         "instance": "",
         "job": ""
@@ -1625,7 +1664,7 @@
         "name": "CapitalDesc",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.724Z",
+        "lastReceived": "2026-12-30T15:22:50.574Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1667,17 +1706,17 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {
-          "description": "capital description",
-          "summary": "small summary"
-        },
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {
+          "description": "capital description",
+          "summary": "small summary"
+        },
         "alertname": "CapitalDesc",
         "value": "",
         "instance": "",
@@ -1702,7 +1741,7 @@
         "name": "CollisionLastReceived",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.724Z",
+        "lastReceived": "2026-12-30T15:22:50.574Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1746,14 +1785,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "CollisionLastReceived",
         "lastreceived": "qa-lastreceived-value",
         "value": "",
@@ -1779,7 +1818,7 @@
         "name": "CollisionSourceLabels",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.724Z",
+        "lastReceived": "2026-12-30T15:22:50.574Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1823,14 +1862,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "CollisionSourceLabels",
         "sourcelabels": "qa-sourcelabels-value",
         "value": "",
@@ -1856,7 +1895,7 @@
         "name": "CollisionCommentsCount",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.725Z",
+        "lastReceived": "2026-12-30T15:22:50.574Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1900,14 +1939,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "CollisionCommentsCount",
         "value": "",
         "instance": "",
@@ -1932,7 +1971,7 @@
         "name": "CollisionURL",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.725Z",
+        "lastReceived": "2026-12-30T15:22:50.574Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -1976,14 +2015,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "CollisionURL",
         "value": "",
         "instance": "",
@@ -2008,7 +2047,7 @@
         "name": "CollisionCommentsCountLower",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.725Z",
+        "lastReceived": "2026-12-30T15:22:50.574Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -2052,14 +2091,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "CollisionCommentsCountLower",
         "value": "",
         "instance": "",
@@ -2084,7 +2123,7 @@
         "name": "CollisionEnrichedFields",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.725Z",
+        "lastReceived": "2026-12-30T15:22:50.574Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -2128,14 +2167,14 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "CollisionEnrichedFields",
         "value": "",
         "instance": "",
@@ -2160,7 +2199,7 @@
         "name": "CollisionDescriptionFormat",
         "status": "firing",
         "severity": "info",
-        "lastReceived": "2026-12-30T14:49:35.725Z",
+        "lastReceived": "2026-12-30T15:22:50.574Z",
         "firingStartTime": null,
         "firingStartTimeSinceLastResolved": null,
         "firingCounter": 0,
@@ -2204,15 +2243,91 @@
         "enriched_fields": [],
         "incident": null,
         "endsAt": "0001-01-01T00:00:00Z",
-        "annotations": {},
-        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
         "payload": {
           "startsAt": "2026-03-01T10:00:00Z",
           "endsAt": "0001-01-01T00:00:00Z",
           "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
         },
         "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
         "alertname": "CollisionDescriptionFormat",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "label-collision-incident",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-collisionincident",
+        "labels": {
+          "alertname": "CollisionIncident",
+          "incident": "qa-incident-value"
+        }
+      },
+      "output": {
+        "id": "CollisionIncident",
+        "name": "CollisionIncident",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T15:22:50.575Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "CollisionIncident",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "CollisionIncident",
+          "incident": "qa-incident-value"
+        },
+        "sourceLabels": {
+          "alertname": "CollisionIncident",
+          "incident": "qa-incident-value"
+        },
+        "sourceFingerprint": "fp-collisionincident",
+        "fingerprint": "fp-collisionincident",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": "qa-incident-value",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
+        "alertname": "CollisionIncident",
         "value": "",
         "instance": "",
         "job": ""
