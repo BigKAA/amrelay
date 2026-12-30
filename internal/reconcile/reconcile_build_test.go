@@ -44,6 +44,33 @@ const forkOrphanPage = `{"limit":1000,"offset":0,"count":1,"results":[{` +
 	`"sourceLabels":{"alertname":"HighErrorRate","instance":"web-1"},` +
 	`"sourceFingerprint":"fp-source-1"}]}`
 
+// classicOrphanPageWithEnvironment is a classic DTO whose environment label
+// the formatter popped into the DTO field: the stored labels lack the key.
+const classicOrphanPageWithEnvironment = `{"limit":1000,"offset":0,"count":1,"results":[{` +
+	`"fingerprint":"fp-classic-env-1","status":"firing",` +
+	`"labels":{"alertname":"HighErrorRate","instance":"web-1"},` +
+	`"annotations":{},` +
+	`"startsAt":"2026-01-01T10:00:00Z","endsAt":null,` +
+	`"environment":"staging"}]}`
+
+// forkOrphanPageWithEnvironment is a fork DTO with the popped environment
+// field (the fork keeps the key out of the labels object the same way).
+const forkOrphanPageWithEnvironment = `{"limit":1000,"offset":0,"count":1,"results":[{` +
+	`"fingerprint":"fp-fork-env-1","status":"firing",` +
+	`"labels":{"alertname":"higherrorrate","instance":"web-1"},` +
+	`"annotations":{},` +
+	`"startsAt":null,"endsAt":null,` +
+	`"environment":"production"}]}`
+
+// classicOrphanPageWithEnvironmentLabel stores an alert whose labels still
+// carry the environment key: the DTO field must not override it.
+const classicOrphanPageWithEnvironmentLabel = `{"limit":1000,"offset":0,"count":1,"results":[{` +
+	`"fingerprint":"fp-classic-both-1","status":"firing",` +
+	`"labels":{"alertname":"HighErrorRate","environment":"kept"},` +
+	`"annotations":{},` +
+	`"startsAt":"2026-01-01T10:00:00Z","endsAt":null,` +
+	`"environment":"popped"}]}`
+
 // emptyOrphanPage is a DTO with no labels, annotations or times at all.
 const emptyOrphanPage = `{"limit":1000,"offset":0,"count":1,"results":[{` +
 	`"fingerprint":"fp-bare-1","status":"firing"}]}`
@@ -213,6 +240,7 @@ type forkDTOView struct {
 	Status      string            `json:"status"`
 	Labels      map[string]string `json:"labels"`
 	Annotations map[string]string `json:"annotations"`
+	Environment string            `json:"environment"`
 	Payload     struct {
 		StartsAt *string `json:"startsAt"`
 		EndsAt   *string `json:"endsAt"`
@@ -342,5 +370,97 @@ func TestNilMapsRenderAsObjects(t *testing.T) {
 		if strings.Contains(string(body), `"labels":null`) || strings.Contains(string(body), `"annotations":null`) {
 			t.Errorf("%s payload renders null maps: %s", name, body)
 		}
+	}
+}
+
+// TestReconstructedAlertEnvironmentRoundTrip pins the environment round
+// trip: Keep's Prometheus formatter pops the environment label into the DTO
+// field in BOTH modes (the stored labels never carry the key), so the
+// reconstruction puts the field back into the labels - a stored label wins
+// over the DTO field, and a missing field adds nothing.
+func TestReconstructedAlertEnvironmentRoundTrip(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	// Fork DTO: the popped field returns into the labels.
+	a := reconstructedAlert(storedAlert(t, forkOrphanPageWithEnvironment), now)
+	if a.Labels["environment"] != "production" {
+		t.Errorf("fork Labels[environment] = %q, want the popped production", a.Labels["environment"])
+	}
+
+	// Classic DTO: the classic endpoint runs the same formatter pop.
+	a = reconstructedAlert(storedAlert(t, classicOrphanPageWithEnvironment), now)
+	if a.Labels["environment"] != "staging" {
+		t.Errorf("classic Labels[environment] = %q, want the popped staging", a.Labels["environment"])
+	}
+
+	// Labels that already carry the key win over the DTO field.
+	a = reconstructedAlert(storedAlert(t, classicOrphanPageWithEnvironmentLabel), now)
+	if a.Labels["environment"] != "kept" {
+		t.Errorf("Labels[environment] = %q, want the stored label kept over the DTO field", a.Labels["environment"])
+	}
+
+	// A DTO without the field adds nothing.
+	a = reconstructedAlert(storedAlert(t, forkOrphanPage), now)
+	if _, ok := a.Labels["environment"]; ok {
+		t.Errorf("Labels[environment] = %q, want no key when the DTO field is absent", a.Labels["environment"])
+	}
+}
+
+// TestBuildCarriesEnvironmentAgain renders the rebuilt orphans through both
+// builders: the classic webhook carries the environment label again, and the
+// fork DTO keeps the original environment in its field (BuildFork pops it
+// out of the labels, exactly like the formatter that produced the stored
+// DTO).
+func TestBuildCarriesEnvironmentAgain(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	// Classic: the environment label rides in labels again.
+	e := state.Event{
+		Status:     state.StatusResolved,
+		DetectedAt: now,
+		Alert:      reconstructedAlert(storedAlert(t, classicOrphanPageWithEnvironment), now),
+	}
+	body, err := dispatcher.BuildClassic([]state.Event{e})
+	if err != nil {
+		t.Fatalf("BuildClassic: %v", err)
+	}
+	var message struct {
+		Alerts []classicWebhookAlert `json:"alerts"`
+	}
+	if err := json.Unmarshal(body, &message); err != nil {
+		t.Fatalf("decode classic payload: %v\nbody: %s", err, body)
+	}
+	if len(message.Alerts) != 1 {
+		t.Fatalf("classic payload carries %d alerts, want 1", len(message.Alerts))
+	}
+	if got := message.Alerts[0].Labels["environment"]; got != "staging" {
+		t.Errorf("classic webhook labels[environment] = %q, want staging:\n%s", got, body)
+	}
+
+	// Fork: the DTO field carries the original environment, the labels do
+	// not (the pop happens again on the way out).
+	e = state.Event{
+		Status:     state.StatusResolved,
+		DetectedAt: now,
+		Alert:      reconstructedAlert(storedAlert(t, forkOrphanPageWithEnvironment), now),
+	}
+	body, err = dispatcher.BuildFork([]state.Event{e})
+	if err != nil {
+		t.Fatalf("BuildFork: %v", err)
+	}
+	var dtos []forkDTOView
+	if err := json.Unmarshal(body, &dtos); err != nil {
+		t.Fatalf("decode fork payload: %v\nbody: %s", err, body)
+	}
+	if len(dtos) != 1 {
+		t.Fatalf("fork payload carries %d DTOs, want 1", len(dtos))
+	}
+	if dtos[0].Environment != "production" {
+		t.Errorf("fork DTO environment = %q, want production:\n%s", dtos[0].Environment, body)
+	}
+	if _, ok := dtos[0].Labels["environment"]; ok {
+		t.Errorf("fork DTO labels carry environment: %v (the formatter pops it into the field)", dtos[0].Labels)
 	}
 }

@@ -446,6 +446,17 @@ func reconstructedAlert(a keep.Alert, now time.Time) alertmanager.Alert {
 	if labels == nil {
 		labels = map[string]string{}
 	}
+	// Environment round-trip: Keep's Prometheus formatter popped the
+	// environment label into the DTO field on ingestion, so the stored
+	// labels lack it. Put the value back when Keep reported one and the
+	// labels do not already carry the key - safe in both modes (the
+	// formatter pops it out again on ingestion; the fingerprint is never
+	// recomputed).
+	if a.Environment != "" {
+		if _, ok := labels["environment"]; !ok {
+			labels["environment"] = a.Environment
+		}
+	}
 	annotations := a.Annotations
 	if annotations == nil {
 		annotations = map[string]string{}

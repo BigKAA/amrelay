@@ -66,6 +66,11 @@ type Alert struct {
 	Labels map[string]string `json:"labels"`
 	// Annotations as stored.
 	Annotations map[string]string `json:"annotations"`
+	// Environment is the DTO field Keep's Prometheus formatter fills by
+	// popping the environment label out of the labels object (the default
+	// "unknown" when the alert carried none), so the stored labels never
+	// carry the key. The reconstruction puts the value back.
+	Environment string `json:"environment"`
 	// StartsAt and EndsAt are RFC 3339 strings or null.
 	StartsAt *string `json:"startsAt"`
 	EndsAt   *string `json:"endsAt"`
