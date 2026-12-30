@@ -1,0 +1,113 @@
+// Package audit renders and writes the audit records of silence write
+// operations (FR-S7). Every create and delete - through the silence
+// management API or through the Alertmanager facade - produces exactly one
+// Info record through the application logger, with the target, the silence
+// id, the matchers, the author, the request source and the result, so an
+// operator can reconstruct who silenced what, from where and what happened.
+//
+// The record is built in this one place so the API and the facade cannot
+// drift apart in what they record. Secret discipline: the record carries the
+// matcher expressions, the comment and the author the caller supplied, but
+// never request headers or credentials - the matchers and texts are what the
+// operator asked Alertmanager to silence, not connection data.
+package audit
+
+import (
+	"log/slog"
+	"net"
+
+	"github.com/BigKAA/amrelay/internal/alertmanager"
+)
+
+// Event kinds, the value of the event attribute.
+const (
+	EventCreated = "silence_created"
+	EventDeleted = "silence_deleted"
+)
+
+// Request sources, the value of the source attribute.
+const (
+	SourceAPI    = "api"
+	SourceFacade = "facade"
+)
+
+// Result values for the usual outcomes; failures carry the sanitized error
+// text in the result attribute instead.
+const (
+	ResultCreated       = "created"
+	ResultDeleted       = "deleted"
+	ResultAlreadyAbsent = "already_absent"
+)
+
+// Entry is one silence write operation to record. The zero fields are
+// rendered as empty values, never skipped, so every record has the same
+// attribute shape and log queries stay simple.
+type Entry struct {
+	Source    string                 // api or facade
+	Event     string                 // silence_created or silence_deleted
+	Target    string                 // amrelay target
+	SilenceID string                 // id assigned by Alertmanager, when known
+	Matchers  []alertmanager.Matcher // matcher expressions of the silence
+	CreatedBy string                 // author the caller supplied
+	Comment   string                 // comment the caller supplied
+	Subject   string                 // authenticated API subject, empty when authentication is off
+	Remote    string                 // remote address of the request; Log records the host only
+	Result    string                 // created, deleted, already_absent or the error text
+}
+
+// Log writes one audit record at Info through the application logger.
+func Log(logger *slog.Logger, e Entry) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	message := "audit: silence created"
+	if e.Event == EventDeleted {
+		message = "audit: silence deleted"
+	}
+	logger.Info(message,
+		"audit", true,
+		"event", e.Event,
+		"source", e.Source,
+		"target", e.Target,
+		"silence_id", e.SilenceID,
+		"matchers", FormatMatchers(e.Matchers),
+		"created_by", e.CreatedBy,
+		"comment", e.Comment,
+		"subject", e.Subject,
+		"remote", RemoteHost(e.Remote),
+		"result", e.Result,
+	)
+}
+
+// FormatMatchers renders matchers as one string of name=value pairs joined
+// with ", ", with "=~" for regular expression matchers, in the order given.
+// It is the same notation the Alertmanager filter syntax uses, so the audit
+// record can be pasted back into an API call.
+func FormatMatchers(matchers []alertmanager.Matcher) string {
+	if len(matchers) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(matchers))
+	for _, m := range matchers {
+		operator := "="
+		if m.IsRegex {
+			operator = "=~"
+		}
+		parts = append(parts, m.Name+operator+m.Value)
+	}
+	out := parts[0]
+	for _, p := range parts[1:] {
+		out += ", " + p
+	}
+	return out
+}
+
+// RemoteHost strips the port from an address, so audit records identify the
+// request source by host only. An address without a parseable host:port
+// shape is kept as it is.
+func RemoteHost(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
+}
