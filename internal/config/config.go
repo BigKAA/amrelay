@@ -76,12 +76,18 @@ func (d *Duration) Set(s string) error {
 
 // Config is the top-level amrelay configuration.
 type Config struct {
-	Mode            string            `yaml:"mode,omitempty"`             // "classic" | "fork"
-	Keep            Keep              `yaml:"keep,omitempty"`             // centralized Keep connection
-	Log             Log               `yaml:"log,omitempty"`              // logging settings
-	PollInterval    Duration          `yaml:"poll_interval,omitempty"`    // alertmanager poll period (default 30s)
-	ResolveAfter    int               `yaml:"resolve_after,omitempty"`    // resolved polls before an alert is sent as resolved (default 2)
-	RefreshInterval Duration          `yaml:"refresh_interval,omitempty"` // full resync period, 0 = off
+	Mode            string   `yaml:"mode,omitempty"`             // "classic" | "fork"
+	Keep            Keep     `yaml:"keep,omitempty"`             // centralized Keep connection
+	Log             Log      `yaml:"log,omitempty"`              // logging settings
+	PollInterval    Duration `yaml:"poll_interval,omitempty"`    // alertmanager poll period (default 30s)
+	ResolveAfter    int      `yaml:"resolve_after,omitempty"`    // resolved polls before an alert is sent as resolved (default 2)
+	RefreshInterval Duration `yaml:"refresh_interval,omitempty"` // full resync period, 0 = off
+	// QueueSize is the event queue capacity per target, counted in events.
+	// One queued event costs roughly 1 KiB of memory, so the worst-case
+	// queue memory is about targets x queue_size x 1 KiB: with the default
+	// of 10000 that is about 10 MiB per target. Lower it when many targets
+	// share a small memory budget (the specification budget is 256 MiB for
+	// the whole process).
 	QueueSize       int               `yaml:"queue_size,omitempty"`       // event queue capacity (default 10000)
 	ShutdownTimeout Duration          `yaml:"shutdown_timeout,omitempty"` // graceful stop budget (default 15s)
 	Labels          map[string]string `yaml:"labels,omitempty"`           // labels added to every relayed event

@@ -103,7 +103,9 @@ type targetWorker struct {
 	lastError  string    // text of the last failed attempt; empty after success
 
 	// Event counters, readable without locks (FR-O5). sent/failed/retries
-	// are mutated by the worker goroutine, dropped also by Enqueue.
+	// are mutated by the worker goroutine, dropped also by Enqueue; failed
+	// is also mutated by a synchronous Shutdown that runs before Start (the
+	// never-started path).
 	sent    atomic.Int64 // events delivered
 	failed  atomic.Int64 // events lost permanently (rejected + shutdown)
 	dropped atomic.Int64 // events dropped on queue overflow

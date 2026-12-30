@@ -5,7 +5,9 @@
 // queue of batches (FR-P7). Each batch of one poll cycle is rendered once
 // into a Keep payload and sent as one request; a batch is never split. The
 // queue is bounded by queue_size events: when it is full the incoming batch
-// is dropped whole and counted (FR-C4). A batch that Keep rejects with a
+// is dropped whole and counted (FR-C4). The queue is per target, and one
+// queued event costs roughly 1 KiB, so the worst-case queue memory is about
+// targets x queue_size x 1 KiB. A batch that Keep rejects with a
 // non-retryable status is dropped and counted; retryable failures repeat the
 // same batch with exponential backoff, so the order inside a target is
 // preserved.
