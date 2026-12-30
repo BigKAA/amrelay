@@ -23,6 +23,21 @@
 //     recomputes one. Keep failing its database lookup answers an empty
 //     result, which produces no events - a safe failure mode.
 //
+// Known limitations, accepted for this phase:
+//
+//   - The FR-R2 guard is all-or-nothing: a custom Keep deduplication rule
+//     that renames only PART of the fingerprints leaves enough overlap for
+//     the guard to pass, and the renamed alerts are then resolved while
+//     Keep still shows them active. Partial renaming cannot be told apart
+//     from a legitimate provider state where most alerts aged out.
+//   - While Keep answers queries but refuses event posts, the same orphans
+//     are re-emitted on every attempt: Keep deduplicates them by
+//     fingerprint, and the dispatcher owns the delivery retries and counts
+//     them.
+//   - The Keep statuses pending and maintenance are out of scope: the CEL
+//     filter never matches them, so such alerts are never resolved by this
+//     step.
+//
 // Scheduling: AfterPoll is handed to the poller (Options.Reconcile) and runs
 // INLINE in the target goroutine right after a successful poll, so it sees
 // exactly the tracker state that produced the poll events and its batches
@@ -122,7 +137,7 @@ type Status struct {
 	Reason         string // human-readable detail for skipped and error
 	KeepAlerts     int    // active alerts Keep reported in the last attempt
 	Matched        int    // Keep alerts found in the tracked set
-	Resolved       int    // resolved events the last attempt emitted
+	Resolved       int    // resolved events the last attempt emitted into the dispatcher queue (delivery and its drops are the dispatcher's business)
 }
 
 // targetState is the per-target state. The poller goroutine of the target
@@ -422,8 +437,10 @@ func (r *Reconciler) Statuses() []Status {
 }
 
 // alertPayload is the subset of the stored payload object the reconstruction
-// falls back to. Classic mode stores the raw Alertmanager webhook alert
-// amrelay sent; fork mode stores the small fork payload.
+// falls back to. In fork mode it is the small fork payload; in classic mode
+// it is the webhook alert MINUS the keys the formatter popped out (labels,
+// annotations, status/state, description, fingerprint), so in practice it
+// still carries startsAt and generatorURL.
 type alertPayload struct {
 	StartsAt     *string `json:"startsAt"`
 	GeneratorURL string  `json:"generatorURL"`
@@ -434,9 +451,9 @@ type alertPayload struct {
 // Keep's copy is the freshest source. EndsAt is the detection time (FR-C3):
 // the alert ended when the absence was noticed, not when Keep last saw it.
 // The labels are NOT run through the configured-labels merger - they are
-// already the final set (classic mode stored exactly what amrelay sent; fork
-// mode stored the lowercased final set, which BuildFork lowercases again
-// idempotently).
+// already the final set as Keep stored it: the lowercased keys of the
+// formatter (which BuildFork lowercases again idempotently) plus the
+// environment the pop removed, restored from the DTO field below.
 func reconstructedAlert(a keep.Alert, now time.Time) alertmanager.Alert {
 	var payload alertPayload
 	if len(a.Payload) > 0 {

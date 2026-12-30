@@ -69,25 +69,34 @@ type Alert struct {
 	Fingerprint string `json:"fingerprint"`
 	// Status is the Keep status: firing, suppressed or acknowledged here.
 	Status string `json:"status"`
-	// Labels is the final label set as stored: in classic mode exactly what
-	// amrelay sent, in fork mode the lowercased final set.
+	// Labels is the final label set as Keep stores it: BOTH modes run the
+	// Prometheus formatter, which lowercases the label keys on ingestion
+	// (a TEAM label arrives here as team) and pops environment into the
+	// Environment field, so the stored keys are lowercase and the key set is
+	// the final set without environment.
 	Labels map[string]string `json:"labels"`
-	// Annotations as stored.
+	// Annotations as stored (lowercased keys, like the labels).
 	Annotations map[string]string `json:"annotations"`
 	// Environment is the DTO field Keep's Prometheus formatter fills by
 	// popping the environment label out of the labels object (the default
 	// "unknown" when the alert carried none), so the stored labels never
 	// carry the key. The reconstruction puts the value back.
 	Environment string `json:"environment"`
-	// StartsAt and EndsAt are RFC 3339 strings or null.
+	// StartsAt and EndsAt are RFC 3339 strings or null. EndsAt stays null
+	// until the alert resolved (firing alerts carry no end).
 	StartsAt *string `json:"startsAt"`
 	EndsAt   *string `json:"endsAt"`
 	// GeneratorURL is a top-level extra in classic mode (null in fork mode;
 	// the fork keeps it inside payload).
 	GeneratorURL string `json:"generatorURL"`
-	// Payload is the raw payload object Keep stored: in classic mode the
-	// Alertmanager webhook alert amrelay sent, in fork mode the small fork
-	// payload. Only startsAt and generatorURL are read from it, as the
+	// Payload is the payload object Keep stored. In fork mode it is the
+	// small fork payload (startsAt, endsAt, generatorURL, silencedBy). In
+	// classic mode it is NOT the raw webhook alert amrelay sent: the
+	// formatter popped labels, annotations, status/state, description and
+	// fingerprint out of it, so what remains is in practice generatorURL
+	// and startsAt (plus endsAt, once the alert resolved - until then the
+	// key is absent). generatorURL is also a top-level extra in classic
+	// mode. Only startsAt and generatorURL are read from it, as the
 	// fallbacks of the reconstruction.
 	Payload json.RawMessage `json:"payload"`
 	// SourceLabels and SourceFingerprint are set in fork mode (the originals
