@@ -80,9 +80,11 @@ func TestIntegrationAlertsFilterAndSilence(t *testing.T) {
 		}
 		deleteSilence(t, httpClient, base, silenceID)
 		// Wait until the silencedBy list of the alert is empty again, so a
-		// rerun never sees a stale silence.
+		// rerun never sees a stale silence. An absent alert counts as
+		// unsilenced too: the alerts expire after two minutes, so a healthy
+		// run whose cleanup takes long must not fail here.
 		waitFor(t, 30*time.Second, "silence removal", func() bool {
-			return silencedByOf(fetchRawAlerts(t, httpClient, base), nameOne) == 0
+			return silencedByOf(fetchRawAlerts(t, httpClient, base), nameOne) <= 0
 		})
 	})
 
@@ -148,7 +150,8 @@ type rawAlert struct {
 	} `json:"status"`
 }
 
-// silencedByOf returns how many silences cover the alert with this name.
+// silencedByOf returns how many silences cover the alert with this name,
+// or -1 when the alert is absent (expired).
 func silencedByOf(alerts []rawAlert, name string) int {
 	for _, a := range alerts {
 		if a.Labels["alertname"] == name {
