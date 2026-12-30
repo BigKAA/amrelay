@@ -140,19 +140,33 @@ func TestApplyNilLabels(t *testing.T) {
 	t.Parallel()
 
 	m := newTestMerger(t, Config{Labels: map[string]string{"env": "prod"}}, nil)
-	out := m.Apply("billing", alertmanager.Alert{Fingerprint: "fp-1"})
+	in := alertmanager.Alert{Fingerprint: "fp-1"}
+	out := m.Apply("billing", in)
 
 	if !maps.Equal(out.Labels, map[string]string{"env": "prod"}) {
 		t.Errorf("final labels = %v, want only the configured label", out.Labels)
 	}
-	if out.SourceLabels != nil {
-		t.Errorf("SourceLabels = %v, want nil: the original map was nil", out.SourceLabels)
+	// A nil original must surface as a non-nil empty map: the fork DTO
+	// builder falls back to the final labels on nil and would leak the
+	// configured labels into sourceLabels.
+	if out.SourceLabels == nil {
+		t.Fatalf("SourceLabels = nil, want a non-nil empty map")
+	}
+	if len(out.SourceLabels) != 0 {
+		t.Errorf("SourceLabels = %v, want empty: the original map was nil", out.SourceLabels)
+	}
+	if reflect.ValueOf(out.SourceLabels).Pointer() == reflect.ValueOf(out.Labels).Pointer() {
+		t.Error("SourceLabels aliases the final labels map")
 	}
 	if out.SourceFingerprint != "fp-1" {
 		t.Errorf("SourceFingerprint = %q, want fp-1", out.SourceFingerprint)
 	}
 	if want := Fingerprint("billing", map[string]string{"env": "prod"}); out.Fingerprint != want {
 		t.Errorf("Fingerprint = %s, want the relayed %s", out.Fingerprint, want)
+	}
+	// The nil-label input alert value stays untouched.
+	if in.Labels != nil || in.SourceLabels != nil {
+		t.Errorf("the input alert value was mutated: %+v", in)
 	}
 }
 

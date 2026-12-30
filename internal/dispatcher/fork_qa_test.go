@@ -326,6 +326,47 @@ func TestQAForkSourceFieldsUnderMergePolicies(t *testing.T) {
 	})
 }
 
+// TestQAForkDecoratedAlertWithoutOriginalLabelsRendersEmptySource drives the
+// labels.Merger over an alert that carries NO labels at all (a nil
+// Alertmanager label map) and pins FR-F3 at the DTO boundary: sourceLabels
+// renders an empty object - never the configured labels, which would leak
+// into the fork's silence matchers.
+func TestQAForkDecoratedAlertWithoutOriginalLabelsRendersEmptySource(t *testing.T) {
+	t.Parallel()
+	merger, err := labels.NewMerger(labels.Config{
+		Labels: map[string]string{"environment": "prod", "team": "billing"},
+	}, slog.New(&recordLog{}))
+	if err != nil {
+		t.Fatalf("NewMerger: %v", err)
+	}
+	decorated := merger.Apply("billing", alertmanager.Alert{Fingerprint: "am-fp-nil"})
+	if decorated.SourceLabels == nil {
+		t.Fatalf("the merger left SourceLabels nil for a nil original label map")
+	}
+	decoded := decodeForkArray(t, []state.Event{
+		{Status: state.StatusFiring, Alert: decorated, DetectedAt: conformanceDetectedAt},
+	})
+	dto := decoded[0]
+	sourceLabels := stringMap(dto["sourceLabels"])
+	if len(sourceLabels) != 0 {
+		t.Errorf("sourceLabels = %v, want an empty object, never the configured labels", sourceLabels)
+	}
+	labelsObject := stringMap(dto["labels"])
+	if labelsObject["team"] != "billing" {
+		t.Errorf("labels = %v, want the configured final labels", labelsObject)
+	}
+	if _, present := labelsObject["environment"]; present {
+		t.Errorf("labels = %v carries the popped environment", labelsObject)
+	}
+	// environment is popped into its DTO field, not left in the labels.
+	if got := dto["environment"]; got != "prod" {
+		t.Errorf("environment = %v, want prod from the configured label", got)
+	}
+	if got := dto["sourceFingerprint"]; got != "am-fp-nil" {
+		t.Errorf("sourceFingerprint = %v, want the Alertmanager fingerprint", got)
+	}
+}
+
 // TestQAForkSuppressedThenResolvedDropsSilencedBy pins FR-F4 boundaries: the
 // silencedBy list travels only with the suppressed status. A suppressed
 // alert that resolves renders one resolved DTO without the silencedBy key,
