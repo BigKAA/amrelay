@@ -465,6 +465,15 @@ func TestNewRejectsInvalidOptions(t *testing.T) {
 			wantErr:    `invalid header name "Bad Header"`,
 			wantTarget: true,
 		},
+		{
+			name: "unknown label conflict policy",
+			config: newTarget(func(tg *config.Target) {
+				tg.Labels = map[string]string{"team": "ops"}
+				tg.LabelConflict = "replace"
+			}),
+			wantErr:    `unknown conflict policy "replace"`,
+			wantTarget: true,
+		},
 	}
 
 	if _, err := New(Options{}); err == nil || !strings.Contains(err.Error(), "config is required") {
