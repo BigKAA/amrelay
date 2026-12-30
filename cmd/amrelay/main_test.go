@@ -425,6 +425,14 @@ telemetry:
 	}
 	savedStdout := os.Stdout
 	os.Stdout = pipeW
+	// Restore stdout on every exit path: a fatal in between would leave the
+	// pipe in place for the rest of the package, and later tests would block
+	// once its buffer fills.
+	t.Cleanup(func() {
+		os.Stdout = savedStdout
+		_ = pipeW.Close()
+		_ = pipeR.Close()
+	})
 	captured := make(chan []byte, 1)
 	go func() {
 		data, _ := io.ReadAll(pipeR)
@@ -466,13 +474,28 @@ telemetry:
 		t.Fatal("serve did not exit after the second signal")
 	}
 
-	// The shutdown goroutine logs right after the deferred cancel, so give
-	// it a moment before restoring stdout and reading what was captured.
-	time.Sleep(500 * time.Millisecond)
+	// Telemetry is the last server the shutdown goroutine stops, and its
+	// Shutdown closes the listener before anything else, so once the port
+	// refuses connections both shutdown warnings (if the bug exists) are
+	// already written. A blind sleep here could restore stdout too early and
+	// pass while the warnings land on the real stdout.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := http.Get(telemetryURL + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if time.Now().After(deadline) {
+				t.Fatal("telemetry listener still open after the fast exit")
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		break
+	}
+	time.Sleep(50 * time.Millisecond) // let the shutdown goroutine return
 	os.Stdout = savedStdout
 	_ = pipeW.Close()
 	out := string(<-captured)
-	_ = pipeR.Close()
 
 	if strings.Contains(out, "context canceled") {
 		t.Fatalf("the fast exit logged context canceled warnings:\n%s", out)
