@@ -931,6 +931,25 @@ func TestNewValidatesOptions(t *testing.T) {
 	})
 }
 
+// TestDefaultSenderSharesOneKeepClient pins that New builds ONE Keep client
+// for the default sender factory and hands the same instance to every target:
+// all targets talk to the same Keep, so one connection pool serves them all.
+func TestDefaultSenderSharesOneKeepClient(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig("http://keep.example:8080", 10, "aaa", "bbb", "ccc")
+	d, _ := newDispatcher(t, Options{Config: cfg})
+	for _, w := range d.order {
+		if _, ok := w.sender.(*keep.Client); !ok {
+			t.Fatalf("target %s sender is %T, want *keep.Client", w.name, w.sender)
+		}
+	}
+	for _, w := range d.order[1:] {
+		if w.sender != d.order[0].sender {
+			t.Errorf("target %s got its own Keep client, want the shared instance of %s", w.name, d.order[0].name)
+		}
+	}
+}
+
 // TestDefaultBackoffSchedule pins the exponential schedule.
 func TestDefaultBackoffSchedule(t *testing.T) {
 	t.Parallel()

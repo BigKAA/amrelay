@@ -52,8 +52,9 @@ type Options struct {
 	// Build renders the payload of one batch; nil uses BuildClassic. Fork
 	// mode gets its own builder in a later phase.
 	Build func(events []state.Event) ([]byte, error)
-	// NewSender builds the sender of one target; nil builds a Keep client
-	// from the global keep section. Tests inject fakes.
+	// NewSender builds the sender of one target; nil builds ONE Keep client
+	// from the global keep section and shares it with every target. Tests
+	// inject fakes.
 	NewSender func(target config.Target) (Sender, error)
 	// Backoff returns the wait before retry number attempt (1 = first
 	// retry); nil uses the default exponential schedule capped at 60s.
@@ -75,7 +76,6 @@ type Dispatcher struct {
 	runCancel context.CancelFunc
 	wg        sync.WaitGroup
 	started   atomic.Bool
-	stopping  atomic.Bool
 }
 
 // targetWorker owns one target: its queue, its sender and its delivery
@@ -113,11 +113,12 @@ type targetWorker struct {
 	failStreak int
 }
 
-// New validates the options, builds one sender per target and registers the
-// metrics. It returns an error naming the target when a sender cannot be
-// built, when a target name is empty or duplicated, or when the metrics
-// cannot be registered (for example two dispatchers built on one registry).
-// Zero targets is valid: Start then launches nothing.
+// New validates the options, builds the target senders and registers the
+// metrics. Without Options.NewSender every target shares one Keep client
+// built from the global keep section. It returns an error naming the target
+// when a sender cannot be built, when a target name is empty or duplicated,
+// or when the metrics cannot be registered (for example two dispatchers
+// built on one registry). Zero targets is valid: Start then launches nothing.
 func New(opts Options) (*Dispatcher, error) {
 	if opts.Config == nil {
 		return nil, errors.New("dispatcher: config is required")
@@ -194,12 +195,18 @@ func New(opts Options) (*Dispatcher, error) {
 	}, nil
 }
 
-// defaultNewSender builds a Keep client from the global keep section; the
-// per-target keep settings carry only the provider identity, so the target
-// itself is not needed for the connection.
+// defaultNewSender builds ONE Keep client from the global keep section and
+// hands the same instance to every target: all targets talk to the same
+// Keep, so one connection pool serves them all. The per-target keep settings
+// carry only the provider identity, which stays a per-request parameter.
+// New calls the factory sequentially, so the memoization needs no locking.
 func defaultNewSender(cfg *config.Config, userAgent string) func(_ config.Target) (Sender, error) {
+	var shared Sender
 	return func(_ config.Target) (Sender, error) {
-		return keep.New(keep.Options{
+		if shared != nil {
+			return shared, nil
+		}
+		client, err := keep.New(keep.Options{
 			URL:                cfg.Keep.URL,
 			APIKey:             cfg.Keep.APIKey,
 			CAFile:             cfg.Keep.CAFile,
@@ -208,6 +215,11 @@ func defaultNewSender(cfg *config.Config, userAgent string) func(_ config.Target
 			Timeout:            sendTimeout,
 			UserAgent:          userAgent,
 		})
+		if err != nil {
+			return nil, err
+		}
+		shared = client
+		return shared, nil
 	}
 }
 
@@ -316,7 +328,6 @@ func (d *Dispatcher) Enqueue(target string, batch []state.Event) bool {
 // shutdown and log them. Calling Shutdown without Start drains what was
 // queued before it the same way.
 func (d *Dispatcher) Shutdown(ctx context.Context) error {
-	d.stopping.Store(true)
 	if !d.started.Load() {
 		// The workers never ran: mark every worker stopping and drain the
 		// queues synchronously.
