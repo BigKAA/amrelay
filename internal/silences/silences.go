@@ -98,6 +98,7 @@ func New(opts Options) (*Handler, error) {
 func (h *Handler) Register(r Registrar) {
 	r.Handle("/api/v1/targets", http.HandlerFunc(h.handleTargets))
 	r.Handle("/api/v1/targets/{target}/alerts", http.HandlerFunc(h.handleTargetAlerts))
+	r.Handle("/api/v1/silences", http.HandlerFunc(h.handleSilences))
 }
 
 // successEnvelope is the answer of every successful call.

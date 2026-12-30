@@ -83,6 +83,13 @@ func newAMStub(t *testing.T) *amStub {
 	return s
 }
 
+// setScript pins the answer of every non-alerts request.
+func (s *amStub) setScript(answer func(r *http.Request, body []byte) (int, string)) {
+	s.mu.Lock()
+	s.answer = answer
+	s.mu.Unlock()
+}
+
 func (s *amStub) setAlerts(alerts ...alertmanager.Alert) {
 	s.mu.Lock()
 	s.alerts = alerts
@@ -90,6 +97,19 @@ func (s *amStub) setAlerts(alerts ...alertmanager.Alert) {
 }
 
 func (s *amStub) url() string { return s.srv.URL }
+
+// requests returns the recorded requests with the given method and path.
+func (s *amStub) requests(method, path string) []capturedRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]capturedRequest, 0, len(s.reqs))
+	for _, r := range s.reqs {
+		if r.method == method && r.path == path {
+			out = append(out, r)
+		}
+	}
+	return out
+}
 
 // harness wires the handler under test to a real poller driven by the stub.
 type harness struct {
