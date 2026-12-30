@@ -481,9 +481,10 @@ func (w *targetWorker) pop() ([]state.Event, bool) {
 func (w *targetWorker) deliver(runCtx context.Context, batch []state.Event) {
 	body, err := w.build(batch)
 	if err != nil {
-		// BuildClassic only errors on an empty batch, which Enqueue rejects;
-		// any build failure is treated as a permanent rejection so the queue
-		// never stalls on a payload the worker cannot render.
+		// The mode's builder (BuildClassic or BuildFork) only errors on an
+		// empty batch, which Enqueue rejects; any build failure is treated
+		// as a permanent rejection so the queue never stalls on a payload
+		// the worker cannot render.
 		w.rejectBatch(batch, fmt.Sprintf("build payload: %v", err))
 		return
 	}

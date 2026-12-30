@@ -16,6 +16,14 @@ PrometheusProvider._format_alert, and writes one JSON document:
 
     {
       "fork_commit": <git HEAD of the fork checkout>,
+      "dto_fields": [
+        {
+          "name": <AlertDto attribute name>,
+          "alias": <only present when the model sets one>,
+          "default": <null when the runtime attribute can be None, otherwise
+                      {"kind": "always-set" | <type name>, "value": ...}>
+        }
+      ],
       "cases": [
         {
           "name": <case name>,

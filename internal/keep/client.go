@@ -5,9 +5,11 @@
 // {base}/alerts/event/prometheus; Keep formats every entry of its alerts
 // array, so one request carries one poll cycle (FR-P7, FR-C1). Fork mode
 // posts the Keep-native DTO list to {base}/alerts/event (FR-F1). Both
-// endpoints take optional provider_id and provider_name query parameters
-// (in fork mode the configuration requires provider_id) and the API key in
-// the X-API-KEY header.
+// endpoints take an optional provider_id query parameter (in fork mode the
+// configuration requires it) and the API key in the X-API-KEY header.
+// provider_name is meaningful on the classic endpoint only: the generic
+// endpoint has no provider_name parameter, and the fork ignores one if it
+// is sent.
 //
 // Error discipline mirrors the alertmanager client: a non-2xx answer becomes
 // an *HTTPError carrying only the status code, response bodies are never read
@@ -176,9 +178,12 @@ func (c *Client) SendPrometheusEvent(ctx context.Context, provider Provider, bod
 
 // SendGenericEvent posts one Keep-native DTO payload to
 // POST {base}/alerts/event[?provider_id=..][&provider_name=..] (FR-F1).
-// Fork mode requires provider_id, enforced by the configuration validation;
-// here the query parameter is simply sent when set. The answer, error and
-// retry contracts are the same as for SendPrometheusEvent.
+// The generic endpoint takes no provider_name parameter: whatever is sent
+// there is ignored by the fork, and provider_name is meaningful on the
+// classic endpoint only. Fork mode requires provider_id, enforced by the
+// configuration validation; here the query parameters are simply sent when
+// set. The answer, error and retry contracts are the same as for
+// SendPrometheusEvent.
 func (c *Client) SendGenericEvent(ctx context.Context, provider Provider, body []byte) error {
 	return c.postEvent(ctx, provider, body, genericEventsPath)
 }
