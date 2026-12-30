@@ -132,22 +132,34 @@ func TestServeBadConfigExitsWithOne(t *testing.T) {
 	}
 }
 
-// reservePort binds a port and closes it again, returning the port number.
-func reservePort(t *testing.T) int {
+// reservePorts opens n listeners on 127.0.0.1 at the same time, reads their
+// ports and closes them all again. The OS hands out distinct ports to
+// concurrently open listeners, so the returned ports are distinct; binding
+// one port at a time and closing it before the next can return the same port
+// twice (observed about 1 in 20000 runs, more often under churn), which made
+// telemetry and the API collide and the serve tests fail with exit code 1.
+func reservePorts(t *testing.T, n int) []int { //nolint:unparam // every serve test reserves the same telemetry and API pair
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
+	listeners := make([]net.Listener, n)
+	ports := make([]int, n)
+	for i := range listeners {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reserve port %d: %v", i, err)
+		}
+		listeners[i] = ln
+		ports[i] = ln.Addr().(*net.TCPAddr).Port
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	for _, ln := range listeners {
+		_ = ln.Close()
+	}
+	return ports
 }
 
 func TestServeLifecycle(t *testing.T) {
 	// The first argument is not a known subcommand: serve must run by default.
-	telemetryPort := reservePort(t)
-	apiPort := reservePort(t)
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
 
 	path := writeTempConfig(t, `
 mode: classic
@@ -264,8 +276,8 @@ func TestServeHelpGoesToInjectedWriter(t *testing.T) {
 // immediately with the conventional code 130 instead of draining the whole
 // shutdown budget.
 func TestServeSecondSignalExits130(t *testing.T) {
-	telemetryPort := reservePort(t)
-	apiPort := reservePort(t)
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
 	path := writeTempConfig(t, `
 mode: classic
 keep:
@@ -337,8 +349,8 @@ func TestServeRealWiringExits130(t *testing.T) {
 }
 
 func runOneRealSignalIteration(t *testing.T) {
-	telemetryPort := reservePort(t)
-	apiPort := reservePort(t)
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
 	path := writeTempConfig(t, `
 mode: classic
 keep:
@@ -399,8 +411,8 @@ telemetry:
 // Shutdown calls return context.Canceled. That is the fast exit working as
 // designed, so no shutdown warning may carry "context canceled".
 func TestServeSecondSignalFastExitLogsNoContextCanceled(t *testing.T) {
-	telemetryPort := reservePort(t)
-	apiPort := reservePort(t)
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
 	path := writeTempConfig(t, `
 mode: classic
 keep:
@@ -513,8 +525,8 @@ telemetry:
 func TestSecondSignalArmsFastExitWhenContextCancelledToo(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
-			telemetryPort := reservePort(t)
-			apiPort := reservePort(t)
+			ports := reservePorts(t, 2)
+			telemetryPort, apiPort := ports[0], ports[1]
 			path := writeTempConfig(t, `
 mode: classic
 keep:
@@ -563,8 +575,8 @@ telemetry:
 // already draining. runServe must still stop gracefully with exit code 0 and
 // must not hang: a single late signal has no second-signal fast exit to arm.
 func TestContextCancelledFirstLateSignalStopsGracefully(t *testing.T) {
-	telemetryPort := reservePort(t)
-	apiPort := reservePort(t)
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
 	path := writeTempConfig(t, `
 mode: classic
 keep:
@@ -685,8 +697,8 @@ func waitMetricSample(t *testing.T, url, nameAndLabels string, pred func(float64
 // The poller runs inside serve: its first poll is immediate and the FR-O1
 // per-target metrics appear on the telemetry /metrics endpoint.
 func TestServeRunsPollerAndExposesMetrics(t *testing.T) {
-	telemetryPort := reservePort(t)
-	apiPort := reservePort(t)
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
 	am := newAlertmanagerStub(t, oneAlertJSON)
 
 	path := writeTempConfig(t, `
@@ -738,8 +750,8 @@ telemetry:
 // bound to the poller context, so cancellation aborts the in-flight poll and
 // serve exits well under the 10s request timeout.
 func TestServeStopsPromptlyWhenTargetHangs(t *testing.T) {
-	telemetryPort := reservePort(t)
-	apiPort := reservePort(t)
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
 	arrived := make(chan struct{}, 1)
 	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -801,8 +813,8 @@ telemetry:
 // configuration validation but the Alertmanager client rejects it) fails
 // serve with exit code 1 after shutting the servers down.
 func TestServePollerFailureExitsWithOne(t *testing.T) {
-	telemetryPort := reservePort(t)
-	apiPort := reservePort(t)
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
 	path := writeTempConfig(t, `
 mode: classic
 keep:

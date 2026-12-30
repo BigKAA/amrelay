@@ -10,6 +10,17 @@
 // cancelling it stops every goroutine promptly (the serve shutdown relies on
 // this).
 //
+// Labels: the configured labels of a target (the global labels overlaid with
+// the target labels) are merged into the poll result BEFORE the state
+// machine, so the tracker compares content on the final label set and every
+// event carries the final labels, the relayed fingerprint and the source
+// labels as Alertmanager sent them. A target without configured labels skips
+// the merger entirely. Under the override policy two Alertmanager alerts can
+// collapse into one final label set and one relayed fingerprint; the tracker
+// keeps them apart by the source fingerprint and, when one of them
+// disappears, re-sends the survivor instead of emitting a resolved event for
+// the shared fingerprint (see the state package).
+//
 // FR-T3 guarantee: when every URL of a target is unreachable, the client
 // reports ErrAllDown and the poller does not touch the tracker and emits no
 // events. The alert state freezes until at least one URL answers again, so a
@@ -31,6 +42,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -40,6 +52,7 @@ import (
 
 	"github.com/BigKAA/amrelay/internal/alertmanager"
 	"github.com/BigKAA/amrelay/internal/config"
+	"github.com/BigKAA/amrelay/internal/labels"
 	"github.com/BigKAA/amrelay/internal/state"
 )
 
@@ -70,11 +83,13 @@ type Poller struct {
 	targets []*targetWorker
 }
 
-// targetWorker is the per-target state: the client and tracker it owns, the
-// published snapshot, and the loop bookkeeping owned by its goroutine.
+// targetWorker is the per-target state: the client, label merger and tracker
+// it owns, the published snapshot, and the loop bookkeeping owned by its
+// goroutine.
 type targetWorker struct {
 	name     string
 	client   *alertmanager.Client
+	merger   *labels.Merger
 	tracker  *state.Tracker
 	interval time.Duration
 	refresh  time.Duration
@@ -118,7 +133,7 @@ func New(opts Options) (*Poller, error) {
 
 	targets := make([]*targetWorker, 0, len(cfg.Targets))
 	for i := range cfg.Targets {
-		w, err := newTargetWorker(cfg, &cfg.Targets[i], opts.UserAgent)
+		w, err := newTargetWorker(cfg, &cfg.Targets[i], opts.UserAgent, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -148,9 +163,9 @@ func workerNames(targets []*targetWorker) []string {
 	return names
 }
 
-// newTargetWorker builds the client and tracker of one target; every error
-// names the target.
-func newTargetWorker(cfg *config.Config, t *config.Target, userAgent string) (*targetWorker, error) {
+// newTargetWorker builds the client, label merger and tracker of one target;
+// every error names the target.
+func newTargetWorker(cfg *config.Config, t *config.Target, userAgent string, logger *slog.Logger) (*targetWorker, error) {
 	if len(t.URLs) == 0 {
 		return nil, fmt.Errorf("poller: target %q: at least one url is required", t.Name)
 	}
@@ -176,6 +191,10 @@ func newTargetWorker(cfg *config.Config, t *config.Target, userAgent string) (*t
 	if err != nil {
 		return nil, fmt.Errorf("poller: target %q: %w", t.Name, err)
 	}
+	merger, err := targetLabelMerger(t, cfg.Labels, logger)
+	if err != nil {
+		return nil, fmt.Errorf("poller: target %q: %w", t.Name, err)
+	}
 	tracker, err := state.NewTracker(state.Options{Mode: cfg.Mode, ResolveAfter: cfg.ResolveAfter})
 	if err != nil {
 		return nil, fmt.Errorf("poller: target %q: %w", t.Name, err)
@@ -184,12 +203,31 @@ func newTargetWorker(cfg *config.Config, t *config.Target, userAgent string) (*t
 	w := &targetWorker{
 		name:     t.Name,
 		client:   client,
+		merger:   merger,
 		tracker:  tracker,
 		interval: t.PollInterval.Duration,
 		refresh:  cfg.RefreshInterval.Duration,
 	}
 	w.snapshot.Store(initialStatus(t))
 	return w, nil
+}
+
+// targetLabelMerger builds the label merger of one target: the global labels
+// overlaid with the target labels (the target value wins on a name
+// collision), and the conflict policy of the target. Config validation and
+// defaults normally fill the policy, but the poller must never panic on a
+// hand-built configuration, so an unknown policy is an error.
+func targetLabelMerger(t *config.Target, global map[string]string, logger *slog.Logger) (*labels.Merger, error) {
+	merged := make(map[string]string, len(global)+len(t.Labels))
+	maps.Copy(merged, global)
+	maps.Copy(merged, t.Labels)
+	merger, err := labels.NewMerger(labels.Config{Labels: merged, Conflict: t.LabelConflict}, logger)
+	if err != nil {
+		// NewMerger errors already start with the "labels: " prefix; wrapping
+		// would show the user a doubled "labels: labels:".
+		return nil, err
+	}
+	return merger, nil
 }
 
 // initialStatus builds the pre-first-poll snapshot: every URL unknown, no
@@ -318,9 +356,15 @@ func (w *targetWorker) poll(ctx context.Context, p *Poller) {
 	w.snapshot.Store(status)
 }
 
-// applySuccessfulPoll feeds the tracker, emits events and fills the counting
-// fields of the snapshot.
+// applySuccessfulPoll decorates the alerts with the configured labels (when
+// any are configured), feeds the tracker, emits events and fills the
+// counting fields of the snapshot.
 func (w *targetWorker) applySuccessfulPoll(start time.Time, alerts []alertmanager.Alert, status *Status, p *Poller) {
+	if w.merger.Configured() {
+		// The labels are applied BEFORE the state machine, so the tracker
+		// compares content on the final label set and every event carries it.
+		alerts = w.merger.ApplyBatch(w.name, alerts)
+	}
 	refresh := w.refresh > 0 && start.Sub(w.lastRefresh) >= w.refresh
 	if refresh {
 		w.lastRefresh = start

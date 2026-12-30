@@ -41,6 +41,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because Alertmanager rewrites it on every send)
 - Periodic re-send of the current alert state every `refresh_interval` (0, off,
   by default)
+- Configured labels: the top-level `labels` section applies to every target, a
+  target's `labels` section only to that target (the target value wins when a
+  name occurs in both). When an alert already carries the label,
+  `label_conflict` decides: `override` (default) replaces the Alertmanager
+  value, `keep` preserves it. A conflict is logged at warning level once per
+  label and target, then at debug level with a per-poll count, so a persistent
+  conflict cannot flood the log
+- When configured labels change the label set, the relayed fingerprint is
+  recomputed as SHA-256 over the target name and the sorted `name=value` pairs;
+  otherwise the Alertmanager fingerprint is passed unchanged. The original
+  labels and fingerprint stay on the alert as the source of the fork mode
+  payload. Alerts that collapse into one label set under `override` remain
+  tracked as separate alerts, and the surviving one is re-sent when its twin
+  disappears instead of resolving the shared fingerprint
 - Metrics `amrelay_poll_total{target,result}`, `amrelay_poll_duration_seconds`
   and `amrelay_up{target}` on `/metrics`
 - `make test-integration` and the CI job `Integration (alertmanager)` that run

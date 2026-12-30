@@ -19,8 +19,8 @@ import (
 // and the absence of any other amrelay_ family (the status counters are
 // deliberately not exposed as metrics in this phase).
 func TestServeMetricsTextFormat(t *testing.T) {
-	telemetryPort := reservePort(t)
-	apiPort := reservePort(t)
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
 	am := newAlertmanagerStub(t, oneAlertJSON)
 
 	path := writeTempConfig(t, `
