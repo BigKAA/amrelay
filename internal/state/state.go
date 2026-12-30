@@ -243,8 +243,8 @@ func (t *Tracker) Counts() (firing, suppressed int) {
 }
 
 // Len returns the number of tracked alerts, including the ones in the
-// missing countdown. The silence API of a later phase uses it to size and
-// report the tracked state it works on.
+// missing countdown. Later phases use it for status reporting; the tests
+// use it to pin the tracker invariants.
 func (t *Tracker) Len() int { return len(t.entries) }
 
 // Lookup returns the current alert and status of a key, including alerts in
@@ -259,9 +259,9 @@ func (t *Tracker) Lookup(key string) (alertmanager.Alert, string, bool) {
 	return e.alert, e.status, true
 }
 
-// Reset drops the whole state without producing events: use it when the
-// tracker ownership is lost or the target is removed. The silence ownership
-// handover of a later phase calls it for the same reason: once Keep owns the
-// silences, the relay's stale state must not come back as a burst of
-// resolved events.
+// Reset drops the whole state without producing events. It is used when
+// this replica stops owning the target (the replica coordination of a later
+// phase hands the target over to another replica): the stale state must
+// not come back as a burst of resolved events once the target is polled
+// again.
 func (t *Tracker) Reset() { clear(t.entries) }
