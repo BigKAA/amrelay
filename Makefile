@@ -39,6 +39,9 @@ LINT_IMAGE = golangci/golangci-lint:$(LINT_VERSION)
 # Alertmanager used by test-integration (override to test another version)
 ALERTMANAGER_IMAGE ?= prom/alertmanager:v0.35.1
 
+# Tiny image for the readiness probe of test-integration (busybox wget)
+PROBE_IMAGE ?= busybox:stable
+
 # Container name prefix
 CN = amrelay
 
@@ -117,7 +120,7 @@ test-integration:
 			--restart no \
 			$(ALERTMANAGER_IMAGE) 1>/dev/null; \
 		tries=0; \
-		until docker run --rm --network $(INTEGRATION_NETWORK) $(GO_IMAGE) \
+		until docker run --rm --network $(INTEGRATION_NETWORK) $(PROBE_IMAGE) \
 			wget -q -O /dev/null $(INTEGRATION_URL)/-/ready; do \
 			tries=$$((tries + 1)); \
 			if [ "$$tries" -ge 30 ]; then \
@@ -176,12 +179,14 @@ pull:
 	docker pull $(GO_IMAGE)
 	docker pull $(LINT_IMAGE)
 	docker pull $(ALERTMANAGER_IMAGE)
+	docker pull $(PROBE_IMAGE)
 	docker pull gcr.io/distroless/static-debian12:nonroot
 	@echo ""
 	@echo "Images pulled:"
 	@echo "  $(GO_IMAGE)   - build, test, vet, fmt"
 	@echo "  $(LINT_IMAGE) - lint"
 	@echo "  $(ALERTMANAGER_IMAGE) - test-integration"
+	@echo "  $(PROBE_IMAGE) - test-integration readiness probe"
 	@echo "  gcr.io/distroless/static-debian12:nonroot - runtime base image"
 
 ## clean: remove Docker volumes with caches
