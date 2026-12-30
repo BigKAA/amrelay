@@ -509,7 +509,7 @@ telemetry:
 
 	wantHelp := map[string]string{
 		"amrelay_events_sent_total":    "Events delivered to Keep per target.",
-		"amrelay_events_failed_total":  "Events lost permanently per target: rejected by a permanent Keep answer, or left queued when the shutdown budget ended.",
+		"amrelay_events_failed_total":  "Failed events per target by reason: error counts failed attempts that are retried (an event can be counted several times before it is delivered); rejected and shutdown count events lost for good.",
 		"amrelay_events_dropped_total": "Events dropped on queue overflow per target: the incoming batch did not fit the queue and was dropped whole.",
 		"amrelay_queue_depth":          "Events currently queued per target.",
 	}

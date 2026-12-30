@@ -106,7 +106,7 @@ type targetWorker struct {
 	sent    atomic.Int64 // events delivered
 	failed  atomic.Int64 // events lost permanently (rejected + shutdown)
 	dropped atomic.Int64 // events dropped on queue overflow
-	retries atomic.Int64 // failed send attempts
+	retries atomic.Int64 // retryable failed send attempts
 
 	// failStreak is owned by the worker goroutine only.
 	failStreak int
@@ -356,10 +356,10 @@ func (d *Dispatcher) Statuses() []Status {
 type Status struct {
 	Target     string
 	Sent       int64     // events delivered
-	Failed     int64     // events lost permanently (rejected + shutdown)
+	Failed     int64     // events lost for good (rejected + shutdown)
 	Dropped    int64     // events dropped on queue overflow
 	QueueDepth int64     // events currently queued
-	Retries    int64     // failed send attempts
+	Retries    int64     // retryable failed attempts so far
 	LastSend   time.Time // time of the last successful send; zero before it
 	LastError  string    // text of the last failed attempt; empty after success
 }
@@ -443,11 +443,11 @@ func (w *targetWorker) deliver(runCtx context.Context, batch []state.Event) {
 			w.recordSuccess(len(batch))
 			return
 		}
-		w.recordFailedAttempt(attempt, sendErr)
 		if !keep.Retryable(sendErr) {
 			w.rejectBatch(batch, sendErr.Error())
 			return
 		}
+		w.recordFailedAttempt(len(batch), attempt, sendErr)
 		w.waitBackoff(runCtx, attempt)
 	}
 }
@@ -478,9 +478,14 @@ func (w *targetWorker) recordSuccess(n int) {
 	w.logger.Debug("event batch delivered", "target", w.name, "events", n)
 }
 
-// recordFailedAttempt books one failed send attempt; the first failure of a
-// streak logs at Warn, repeats at Debug, like the poller does for targets.
-func (w *targetWorker) recordFailedAttempt(attempt int, err error) {
+// recordFailedAttempt books one retryable failed attempt: the batch is
+// counted under the failed metric with the error reason (the attempt may
+// repeat, so the same event can be counted several times before its
+// delivery), as one retry, and into the failure streak; the first failure of
+// a streak logs at Warn, repeats at Debug, like the poller does for targets.
+// A permanent rejection is not a retry and is booked by rejectBatch instead.
+func (w *targetWorker) recordFailedAttempt(n, attempt int, err error) {
+	w.metrics.addFailed(w.name, ReasonError, n)
 	w.retries.Add(1)
 	w.mu.Lock()
 	w.lastError = err.Error()
@@ -495,10 +500,14 @@ func (w *targetWorker) recordFailedAttempt(attempt int, err error) {
 }
 
 // rejectBatch drops a batch that Keep will never take: a permanent status or
-// a payload that cannot be rendered. The queue continues with the next batch.
+// a payload that cannot be rendered. The batch is lost for good and counted
+// under the rejected reason; the queue continues with the next batch.
 func (w *targetWorker) rejectBatch(batch []state.Event, reason string) {
-	w.failed.Add(int64(len(batch)))
 	w.metrics.addFailed(w.name, ReasonRejected, len(batch))
+	w.failed.Add(int64(len(batch)))
+	w.mu.Lock()
+	w.lastError = reason
+	w.mu.Unlock()
 	w.logger.Error("event batch rejected", "target", w.name, "events", len(batch), "reason", reason)
 	if w.failStreak > 0 {
 		// Keep answered, so the connectivity streak is over even though this

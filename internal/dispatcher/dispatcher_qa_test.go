@@ -96,8 +96,8 @@ func TestQARetryMatrixThroughDispatcher(t *testing.T) {
 			}
 
 			s := findStatus(t, d.Statuses(), "billing")
-			if s.Retries != 1 || s.Dropped != 0 || s.Failed != 2 {
-				t.Errorf("status = %+v, want 1 retry, nothing dropped, 2 failed", s)
+			if s.Retries != 0 || s.Dropped != 0 || s.Failed != 2 {
+				t.Errorf("status = %+v, want no retries (a permanent rejection is not a retry), nothing dropped, 2 failed", s)
 			}
 			if logs.count(slog.LevelError, "event batch rejected") != 1 {
 				t.Errorf("rejection error logs = %d, want 1", logs.count(slog.LevelError, "event batch rejected"))
@@ -105,6 +105,9 @@ func TestQARetryMatrixThroughDispatcher(t *testing.T) {
 
 			if v, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonRejected}); !ok || v != 2 {
 				t.Errorf("failed{rejected} = %v (found %v), want 2", v, ok)
+			}
+			if _, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonError}); ok {
+				t.Error("failed{error} sample exists for a permanent code, want none")
 			}
 			if v, ok := sampleValue(t, reg, MetricEventsSentTotal, map[string]string{"target": "billing"}); !ok || v != 1 {
 				t.Errorf("sent = %v (found %v), want 1", v, ok)
@@ -162,6 +165,11 @@ func TestQARetryMatrixThroughDispatcher(t *testing.T) {
 
 			if v, ok := sampleValue(t, reg, MetricEventsSentTotal, map[string]string{"target": "billing"}); !ok || v != 2 {
 				t.Errorf("sent = %v (found %v), want 2", v, ok)
+			}
+			// Every retryable failed attempt counts the batch under the error
+			// reason: 3 failed attempts over the 2-event batch.
+			if v, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonError}); !ok || v != 6 {
+				t.Errorf("failed{error} = %v (found %v), want 3 failed attempts over the 2-event batch", v, ok)
 			}
 			if _, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonRejected}); ok {
 				t.Error("failed{rejected} sample exists for a retryable code, want none")

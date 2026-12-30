@@ -2,6 +2,11 @@
 // and the queue depth per target. The collectors are registered on the
 // registry given through Options; a nil registry disables metrics.
 //
+// The failed counter distinguishes lost events from failed attempts: the
+// error reason counts failed attempts that are retried, so one event can be
+// counted several times before it is delivered, while rejected and shutdown
+// count events lost for good.
+//
 // Two dispatchers built with the same registry fail with a registration
 // error: silently reusing collectors across dispatchers would merge the
 // state of two configurations into one metric series, so the duplicate
@@ -20,9 +25,10 @@ import (
 const (
 	// MetricEventsSentTotal counts the events delivered to Keep per target.
 	MetricEventsSentTotal = "amrelay_events_sent_total"
-	// MetricEventsFailedTotal counts the events lost permanently per target,
-	// by reason: rejected (a permanent Keep answer) or shutdown (left in the
-	// queue when the shutdown budget ended).
+	// MetricEventsFailedTotal counts the events of failed batches per target,
+	// by reason: error counts failed attempts that are retried (an event can
+	// be counted several times before it is delivered), rejected and shutdown
+	// count events lost for good.
 	MetricEventsFailedTotal = "amrelay_events_failed_total"
 	// MetricEventsDroppedTotal counts the events dropped on queue overflow
 	// per target: the incoming batch did not fit and was dropped whole.
@@ -33,8 +39,13 @@ const (
 
 // Reason label values of MetricEventsFailedTotal.
 const (
-	// ReasonRejected marks the events of a batch Keep answered with a
-	// permanent status (or a payload that could not be rendered).
+	// ReasonError marks the events of a failed attempt that is retried
+	// (network error, 5xx, 408, 429): the batch may still be delivered, so
+	// the same event can be counted several times before its delivery. A
+	// Keep that is down or flaky therefore stays visible in this series.
+	ReasonError = "error"
+	// ReasonRejected marks the events of a batch Keep will never take: a
+	// permanent status answer, or a payload that could not be rendered.
 	ReasonRejected = "rejected"
 	// ReasonShutdown marks the events still queued when the shutdown budget
 	// ended.
@@ -69,7 +80,7 @@ func newDispatchMetrics(reg prometheus.Registerer, targets []string) (*dispatchM
 		}, []string{labelTarget}),
 		failed: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: MetricEventsFailedTotal,
-			Help: "Events lost permanently per target: rejected by a permanent Keep answer, or left queued when the shutdown budget ended.",
+			Help: "Failed events per target by reason: error counts failed attempts that are retried (an event can be counted several times before it is delivered); rejected and shutdown count events lost for good.",
 		}, []string{labelTarget, labelReason}),
 		dropped: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: MetricEventsDroppedTotal,
@@ -104,7 +115,8 @@ func (m *dispatchMetrics) addSent(target string, n int) {
 	m.sent.WithLabelValues(target).Add(float64(n))
 }
 
-// addFailed counts n permanently lost events under the given reason.
+// addFailed counts n failed events under the given reason: error for a
+// retried attempt, rejected and shutdown for events lost for good.
 func (m *dispatchMetrics) addFailed(target, reason string, n int) {
 	if m == nil {
 		return

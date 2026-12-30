@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"runtime"
 	"strings"
 	"sync"
@@ -384,8 +385,8 @@ func TestPermanentRejectionDropsBatchAndContinues(t *testing.T) {
 		t.Fatalf("send calls = %d, want exactly one attempt per batch, no retry", len(calls))
 	}
 	s := findStatus(t, d.Statuses(), "billing")
-	if s.Sent != 0 || s.Retries != 2 {
-		t.Errorf("sent = %d, retries = %d, want 0 permanently rejected attempts counted as 2 failed attempts", s.Sent, s.Retries)
+	if s.Sent != 0 || s.Retries != 0 {
+		t.Errorf("sent = %d, retries = %d, want 0 and 0: a permanent rejection is neither a delivery nor a retry", s.Sent, s.Retries)
 	}
 	if s.LastError == "" || !strings.Contains(s.LastError, "401") {
 		t.Errorf("last error = %q, want the rejected status", s.LastError)
@@ -779,8 +780,8 @@ func TestStatusesValues(t *testing.T) {
 	}
 	waitForStatus(t, d, "billing", func(s Status) bool { return s.Failed == 1 })
 	s = findStatus(t, d.Statuses(), "billing")
-	if s.Sent != 2 || s.Retries != 2 {
-		t.Errorf("sent = %d, retries = %d, want 2 and 2", s.Sent, s.Retries)
+	if s.Sent != 2 || s.Retries != 1 {
+		t.Errorf("sent = %d, retries = %d, want 2 and 1: only the retryable 500 counts as a retry", s.Sent, s.Retries)
 	}
 	if !strings.Contains(s.LastError, "403") {
 		t.Errorf("last error = %q, want the rejected status of the permanent failure", s.LastError)
@@ -991,6 +992,11 @@ func TestMetricsExposed(t *testing.T) {
 	if v, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonRejected}); !ok || v != 1 {
 		t.Errorf("failed{rejected} sample = %v (found %v), want 1", v, ok)
 	}
+	// The retryable 500 attempt of the 2-event batch is counted under the
+	// error reason: a failed attempt, not a loss.
+	if v, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonError}); !ok || v != 2 {
+		t.Errorf("failed{error} sample = %v (found %v), want 2: the retried attempt of the 2-event batch", v, ok)
+	}
 	// Nothing was lost at shutdown and nothing was dropped.
 	if _, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonShutdown}); ok {
 		t.Error("failed{shutdown} sample exists without a shutdown loss, want none")
@@ -1001,6 +1007,98 @@ func TestMetricsExposed(t *testing.T) {
 	if v, ok := sampleValue(t, reg, MetricQueueDepth, map[string]string{"target": "billing"}); !ok || v != 0 {
 		t.Errorf("queue depth sample = %v (found %v), want 0", v, ok)
 	}
+}
+
+// TestFailedMetricCountsRetryableAttempts pins the failed_total contract of
+// the error reason (FR-O1): a retryable failed attempt (503) counts the whole
+// batch under reason error and as one retry while nothing is lost, and the
+// later delivery counts the batch as sent; a permanent rejection (401)
+// counts only reason rejected and is not a retry.
+func TestFailedMetricCountsRetryableAttempts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("503 then 202", func(t *testing.T) {
+		t.Parallel()
+		reg := prometheus.NewRegistry()
+		cfg := testConfig("http://keep.example:8080", 10, "billing")
+		var failedOnce sync.Once
+		failed503 := make(chan struct{})
+		release := make(chan struct{})
+		sender := &funcSender{fn: func(_ context.Context, attempt int, _ string) error {
+			if attempt == 1 {
+				failedOnce.Do(func() { close(failed503) })
+				return &keep.HTTPError{StatusCode: http.StatusServiceUnavailable}
+			}
+			<-release
+			return nil
+		}}
+		d, _ := newDispatcher(t, Options{
+			Config:   cfg,
+			Registry: reg,
+			NewSender: func(_ config.Target) (Sender, error) {
+				return sender, nil
+			},
+			Backoff: func(int) time.Duration { return time.Millisecond },
+		})
+		d.Start()
+		t.Cleanup(cleanupShutdown(d))
+
+		if !d.Enqueue("billing", batch(state.StatusFiring, "fp-1", "fp-2")) {
+			t.Fatal("enqueue failed")
+		}
+		<-failed503
+		waitForStatus(t, d, "billing", func(s Status) bool { return s.Retries == 1 && s.Failed == 0 })
+		if v, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonError}); !ok || v != 2 {
+			t.Errorf("failed{error} = %v (found %v), want len(batch) = 2 after the failed attempt", v, ok)
+		}
+		if _, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonRejected}); ok {
+			t.Error("failed{rejected} sample exists for a retryable attempt, want none")
+		}
+
+		close(release)
+		waitForStatus(t, d, "billing", func(s Status) bool { return s.Sent == 2 })
+		if v, ok := sampleValue(t, reg, MetricEventsSentTotal, map[string]string{"target": "billing"}); !ok || v != 2 {
+			t.Errorf("sent = %v (found %v), want len(batch) = 2 after the success", v, ok)
+		}
+		// The delivered batch is not retroactively counted as lost.
+		if _, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonRejected}); ok {
+			t.Error("failed{rejected} sample exists for a delivered batch, want none")
+		}
+	})
+
+	t.Run("401 permanent", func(t *testing.T) {
+		t.Parallel()
+		reg := prometheus.NewRegistry()
+		cfg := testConfig("http://keep.example:8080", 10, "billing")
+		sender := &funcSender{fn: func(context.Context, int, string) error {
+			return &keep.HTTPError{StatusCode: http.StatusUnauthorized}
+		}}
+		d, _ := newDispatcher(t, Options{
+			Config:   cfg,
+			Registry: reg,
+			NewSender: func(_ config.Target) (Sender, error) {
+				return sender, nil
+			},
+		})
+		d.Start()
+		t.Cleanup(cleanupShutdown(d))
+
+		if !d.Enqueue("billing", batch(state.StatusFiring, "fp-1", "fp-2")) {
+			t.Fatal("enqueue failed")
+		}
+		waitForStatus(t, d, "billing", func(s Status) bool { return s.Failed == 2 })
+
+		if v, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonRejected}); !ok || v != 2 {
+			t.Errorf("failed{rejected} = %v (found %v), want len(batch) = 2", v, ok)
+		}
+		if _, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonError}); ok {
+			t.Error("failed{error} sample exists for a permanent rejection, want none")
+		}
+		s := findStatus(t, d.Statuses(), "billing")
+		if s.Retries != 0 || s.Failed != 2 {
+			t.Errorf("retries = %d, failed = %d, want 0 retries and 2 lost", s.Retries, s.Failed)
+		}
+	})
 }
 
 // TestNoGoroutineLeak checks that the worker goroutines are gone after
