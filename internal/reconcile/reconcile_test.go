@@ -427,7 +427,7 @@ func TestOrphansResolveInSortedBatches(t *testing.T) {
 	if s.Result != ResultOK || s.KeepAlerts != total || s.Matched != 0 || s.Resolved != total {
 		t.Fatalf("status = %+v, want ok with %d keep alerts, 0 matched, %d resolved", s, total, total)
 	}
-	if !strings.Contains(s.Reason, "") || s.Reason != "" {
+	if s.Reason != "" {
 		t.Errorf("Reason = %q, want empty for ok", s.Reason)
 	}
 

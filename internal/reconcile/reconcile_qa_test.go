@@ -665,11 +665,13 @@ func TestQATwoTargetsConcurrentOnOneFakeKeep(t *testing.T) {
 	}
 }
 
-// TestQAHundredThousandAlertsBoundedDecode feeds 100 000 alerts of 100 labels
-// each through the real client in 100 full pages (the page cap boundary) and
-// pins the orphan math on the other side: 99 999 match, exactly the missing
-// one is resolved. The decode cost and memory stay bounded by construction;
-// the test only asserts it completes with the right numbers.
+// TestQAHundredThousandAlertsBoundedDecode feeds 100 000 alerts of a few
+// labels each through the real client in 100 full pages (the page cap
+// boundary) and pins the orphan math on the other side: 99 999 match,
+// exactly the missing one is resolved. The decode cost and memory stay
+// bounded by construction; the test only asserts it completes with the
+// right numbers. The per-alert label count is kept small so the page cap
+// boundary is exercised in seconds even under -race.
 func TestQAHundredThousandAlertsBoundedDecode(t *testing.T) {
 	if testing.Short() {
 		t.Skip("large decode test skipped in short mode")
@@ -677,10 +679,11 @@ func TestQAHundredThousandAlertsBoundedDecode(t *testing.T) {
 	t.Parallel()
 	const total = 100000
 	const perPage = 1000 // ActiveAlerts' page size; exactly the 100-page cap
+	const labelsPerAlert = 5
 
 	var labelsBuilder strings.Builder
 	labelsBuilder.WriteString("{")
-	for i := 0; i < 100; i++ {
+	for i := 0; i < labelsPerAlert; i++ {
 		if i > 0 {
 			labelsBuilder.WriteString(",")
 		}
