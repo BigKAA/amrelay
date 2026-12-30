@@ -81,12 +81,12 @@ func TestQARelayedFingerprintMatchesIndependentSHA256(t *testing.T) {
 	t.Run("keep and equal value keep the alertmanager fingerprint", func(t *testing.T) {
 		t.Parallel()
 		keep := newTestMerger(t, Config{Labels: map[string]string{"team": "cfg-team"}, Conflict: ConflictKeep}, nil)
-		out := keep.Apply("billing", testAlert("fp-1", map[string]string{"alertname": "A", "team": "am-team"}))
+		out := keep.Apply("other", testAlert("fp-1", map[string]string{"alertname": "A", "team": "am-team"}))
 		if out.Fingerprint != "fp-1" {
 			t.Errorf("keep fingerprint = %s, want the alertmanager fp-1: the final set equals the original", out.Fingerprint)
 		}
 		equal := newTestMerger(t, Config{Labels: map[string]string{"team": "am-team"}}, nil)
-		out = equal.Apply("billing", testAlert("fp-1", map[string]string{"alertname": "A", "team": "am-team"}))
+		out = equal.Apply("other", testAlert("fp-1", map[string]string{"alertname": "A", "team": "am-team"}))
 		if out.Fingerprint != "fp-1" {
 			t.Errorf("equal-value fingerprint = %s, want the alertmanager fp-1: nothing changed", out.Fingerprint)
 		}
@@ -184,8 +184,8 @@ func TestQASpecialCharacterConfiguredNames(t *testing.T) {
 	first := testAlert("fp-1", map[string]string{"alertname": "A", "z": "1"})
 	second := testAlert("fp-2", map[string]string{"z": "1", "alertname": "A"})
 
-	outFirst := m.Apply("billing", first)
-	outSecond := m.Apply("billing", second)
+	outFirst := m.Apply("sp-target", first)
+	outSecond := m.Apply("sp-target", second)
 	if !maps.Equal(outFirst.Labels, outSecond.Labels) {
 		t.Errorf("insertion order changed the final labels: %v vs %v", outFirst.Labels, outSecond.Labels)
 	}
@@ -197,13 +197,13 @@ func TestQASpecialCharacterConfiguredNames(t *testing.T) {
 			t.Errorf("configured name %q carried %q, want %q: the special name was not applied", name, got, value)
 		}
 	}
-	if want := documentedFingerprint("billing", outFirst.Labels); outFirst.Fingerprint != want {
+	if want := documentedFingerprint("sp-target", outFirst.Labels); outFirst.Fingerprint != want {
 		t.Errorf("relayed fingerprint = %s, want the independently computed %s", outFirst.Fingerprint, want)
 	}
 
 	// Reapplying the same input is stable (no accumulation through the
 	// merger state).
-	again := m.Apply("billing", first)
+	again := m.Apply("sp-target", first)
 	if !maps.Equal(again.Labels, outFirst.Labels) || again.Fingerprint != outFirst.Fingerprint {
 		t.Errorf("reapplication changed the result: %v / %s", again.Labels, again.Fingerprint)
 	}
