@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/BigKAA/amrelay/internal/alertmanager"
 	"github.com/BigKAA/amrelay/internal/config"
 	"github.com/BigKAA/amrelay/internal/keep"
+	"github.com/BigKAA/amrelay/internal/labels"
 	"github.com/BigKAA/amrelay/internal/state"
 )
 
@@ -766,6 +768,70 @@ func TestBuildForkOrderPreserved(t *testing.T) {
 	}
 	if decoded[1]["id"] != "SecondAlert" || decoded[1]["status"] != state.StatusResolved {
 		t.Errorf("second DTO = %v/%v, want the resolved SecondAlert", decoded[1]["id"], decoded[1]["status"])
+	}
+}
+
+// TestBuildForkLowercaseCollisionIsDeterministic pins the winner rule for
+// final labels that collide after lowercasing: the configured Team and the
+// Alertmanager team are two valid, distinct Prometheus labels, and before
+// the ordering their collapse depended on Go's randomized map iteration (a
+// different attribute value on every run). lowerKeys applies the keys in
+// sorted order, so the key that sorts LAST in byte order wins its value:
+// "team" beats "Team" and the Alertmanager value survives. The fork
+// collapses the same collision into one DTO key as well.
+func TestBuildForkLowercaseCollisionIsDeterministic(t *testing.T) {
+	t.Parallel()
+	build := func() []state.Event {
+		event := forkEvent(state.StatusFiring)
+		event.Alert.Labels = map[string]string{
+			"alertname": "CollisionOrder",
+			"team":      "alertmanager",
+			"Team":      "configured",
+		}
+		return []state.Event{event}
+	}
+	first, err := BuildFork(build())
+	if err != nil {
+		t.Fatalf("BuildFork: %v", err)
+	}
+	// Go randomizes the map iteration order on every run, so the repeats
+	// traverse both colliding orders: a random winner would render
+	// different bytes here.
+	for i := 0; i < 100; i++ {
+		again, err := BuildFork(build())
+		if err != nil {
+			t.Fatalf("BuildFork run %d: %v", i, err)
+		}
+		if string(first) != string(again) {
+			t.Fatalf("payload changed across runs:\n%s\n%s", first, again)
+		}
+	}
+	decoded := decodeForkArray(t, build())
+	if got := stringMap(decoded[0]["labels"])["team"]; got != "alertmanager" {
+		t.Errorf("labels[team] = %q, want the value of the key that sorts last in byte order", got)
+	}
+	if got := decoded[0]["team"]; got != "alertmanager" {
+		t.Errorf("top-level team = %v, want the value of the key that sorts last in byte order", got)
+	}
+
+	// The same collapse through the real configured-labels flow: the merger
+	// adds Team next to the alert's own team, and the winner is the same
+	// documented one.
+	merger, err := labels.NewMerger(labels.Config{Labels: map[string]string{"Team": "configured"}}, slog.New(&recordLog{}))
+	if err != nil {
+		t.Fatalf("NewMerger: %v", err)
+	}
+	alert := forkEvent(state.StatusFiring).Alert
+	alert.Labels = map[string]string{"alertname": "CollisionOrder", "team": "alertmanager"}
+	decorated := merger.Apply("billing", alert)
+	merged := decodeForkArray(t, []state.Event{
+		{Status: state.StatusFiring, Alert: decorated, DetectedAt: conformanceDetectedAt},
+	})
+	if got := stringMap(merged[0]["labels"])["team"]; got != "alertmanager" {
+		t.Errorf("merged labels[team] = %q, want the documented winner", got)
+	}
+	if got := merged[0]["team"]; got != "alertmanager" {
+		t.Errorf("merged top-level team = %v, want the documented winner", got)
 	}
 }
 

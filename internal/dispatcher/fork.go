@@ -291,11 +291,22 @@ func forkExtras(lower map[string]string) map[string]any {
 	return extra
 }
 
-// lowerKeys returns a copy of the map with lowercase keys.
+// lowerKeys returns a copy of the map with lowercase keys. Distinct keys
+// that collapse onto one lowercase form (the configured Team and the
+// Alertmanager team are both valid, distinct Prometheus labels) resolve
+// deterministically: the keys are applied in sorted order, so the key that
+// sorts last in byte order wins its value, no matter which order the map
+// iteration happens to produce. The fork collapses the same collision into
+// one DTO key as well.
 func lowerKeys(m map[string]string) map[string]string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	out := make(map[string]string, len(m))
-	for k, v := range m {
-		out[strings.ToLower(k)] = v
+	for _, k := range keys {
+		out[strings.ToLower(k)] = m[k]
 	}
 	return out
 }
