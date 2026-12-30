@@ -1,0 +1,224 @@
+// Package facade proxies a subset of the Alertmanager API v2 for the fork's
+// Keep provider (FR-S6). The provider is pointed at
+// https://<amrelay>/am/{target} and speaks plain Alertmanager: it fetches
+// alerts and silences, creates and deletes silences, and reads the status.
+// The facade forwards those requests to the target's Alertmanager with
+// amrelay's configured credentials for that target - the caller's own
+// credentials never reach Alertmanager, which is what lets Keep
+// authenticate to amrelay while amrelay holds the Alertmanager secrets.
+//
+// Exactly four paths are forwardable (alerts, silences, silence/{id},
+// status); everything else under /am/ answers 404 with Alertmanager's plain
+// {"error": "..."} shape, because the caller is Keep's Prometheus provider,
+// which expects Alertmanager's error format and carries at most 500
+// characters of the body into its own error texts.
+//
+// The routes are registered only in fork mode: in classic mode /am/* does
+// not exist and the mux answers 404 (FR-S8).
+//
+// Concurrency: the same lock-free shape as the silence API - the poller
+// hands out clients that are safe for concurrent use, and the handler owns
+// nothing mutable.
+package facade
+
+import (
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/BigKAA/amrelay/internal/poller"
+)
+
+// The upstream paths of the forwardable routes, appended to the target's
+// base URL.
+const (
+	alertsUpstreamPath   = "/api/v2/alerts"
+	silencesUpstreamPath = "/api/v2/silences"
+	silenceUpstreamPath  = "/api/v2/silence"
+	statusUpstreamPath   = "/api/v2/status"
+)
+
+// Metric route label values (the facade request log uses the same words).
+const (
+	routeAlerts   = "alerts"
+	routeSilences = "silences"
+	routeSilence  = "silence"
+	routeStatus   = "status"
+	routeOther    = "other"
+)
+
+// Error texts of the facade's own answers, in Alertmanager's plain shape.
+const (
+	errorUnknownTarget = "unknown target"
+	errorNotFound      = "not found"
+	errorInvalidID     = "invalid silence id"
+	errorTooLarge      = "request body too large"
+	errorUnreachable   = "alertmanager unreachable"
+	errorMethod        = "method not allowed"
+)
+
+// targetNamePattern mirrors the config validation of target names. A
+// requested name outside the pattern cannot be a configured target, and it
+// is also not a safe metric label: those requests are recorded under
+// "unknown" instead.
+var targetNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?$`)
+
+// Options configures the facade handler.
+type Options struct {
+	// Poller hands out the per-target Alertmanager clients. Required.
+	Poller *poller.Poller
+	// Registry receives the facade request metrics; nil disables metrics.
+	Registry prometheus.Registerer
+	// Logger receives the access log and forward failures; nil uses
+	// slog.Default().
+	Logger *slog.Logger
+}
+
+// Handler serves the Alertmanager facade. Mount the routes before the API
+// server starts.
+type Handler struct {
+	poller  *poller.Poller
+	logger  *slog.Logger
+	metrics *facadeMetrics // nil when the registry is nil
+}
+
+// Registrar is the route registration surface the handler needs; *server.API
+// satisfies it.
+type Registrar interface {
+	Handle(pattern string, handler http.Handler)
+}
+
+// New builds the handler and registers its metrics. An error names the
+// registration problem (for example two handlers built on one registry).
+func New(opts Options) (*Handler, error) {
+	if opts.Poller == nil {
+		return nil, errors.New("facade: poller is required")
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	metrics, err := newFacadeMetrics(opts.Registry)
+	if err != nil {
+		return nil, err
+	}
+	return &Handler{
+		poller:  opts.Poller,
+		logger:  logger,
+		metrics: metrics,
+	}, nil
+}
+
+// Mount registers the facade routes: the four forwardable paths plus the
+// /am/ catch-all, so every other path under /am/ answers the JSON 404
+// instead of the mux's plain text. A wrong method on a known path answers
+// 405 with the Allow header, also in JSON.
+func (h *Handler) Mount(r Registrar) {
+	h.mountRoute(r, "/am/{target}/api/v2/alerts", routeAlerts, []string{http.MethodGet}, h.alerts)
+	h.mountRoute(r, "/am/{target}/api/v2/silences", routeSilences, []string{http.MethodGet, http.MethodPost}, h.silences)
+	h.mountRoute(r, "/am/{target}/api/v2/silence/{id}", routeSilence, []string{http.MethodGet, http.MethodDelete}, h.silence)
+	h.mountRoute(r, "/am/{target}/api/v2/status", routeStatus, []string{http.MethodGet}, h.status)
+	h.mountCatchAll(r)
+}
+
+// routeFunc serves one request of a known route with the target resolved
+// from the path.
+type routeFunc func(w http.ResponseWriter, r *http.Request, target string)
+
+// mountRoute wraps one route with the method check, the answer recorder and
+// the access log/metrics bookkeeping.
+func (h *Handler) mountRoute(r Registrar, pattern, route string, methods []string, fn routeFunc) {
+	r.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &responseRecorder{ResponseWriter: w}
+		defer func() { h.finish(r, route, rec.code, start) }()
+
+		if !slices.Contains(methods, r.Method) {
+			h.writeError(rec, http.StatusMethodNotAllowed, errorMethod, strings.Join(methods, ", "))
+			return
+		}
+		fn(rec, r, r.PathValue("target"))
+	}))
+}
+
+// mountCatchAll answers everything under /am/ that no route claimed. It is
+// access-logged like a route but carries no route label, so it is not
+// counted in the facade metric (the metric counts the four routes only).
+func (h *Handler) mountCatchAll(r Registrar) {
+	r.Handle("/am/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &responseRecorder{ResponseWriter: w}
+		defer func() { h.finish(r, routeOther, rec.code, start) }()
+		h.writeError(rec, http.StatusNotFound, errorNotFound, "")
+	}))
+}
+
+// finish records the metric of one answered route and the Debug access log
+// line. It runs for every facade request; headers are never logged.
+func (h *Handler) finish(r *http.Request, route string, code int, start time.Time) {
+	duration := time.Since(start)
+	target := metricTarget(r.PathValue("target"))
+	if route != routeOther {
+		h.metrics.record(target, r.Method, route, strconv.Itoa(code))
+	}
+	h.logger.Debug("facade request",
+		"target", target,
+		"method", r.Method,
+		"route", route,
+		"code", code,
+		"duration", duration,
+	)
+}
+
+// metricTarget maps the requested target name to its metric label: names
+// outside the target name pattern are recorded as "unknown" so a hostile
+// caller cannot blow up the label cardinality.
+func metricTarget(name string) string {
+	if targetNamePattern.MatchString(name) {
+		return name
+	}
+	return "unknown"
+}
+
+// facadeError is the answer body shape of the facade's own errors, the
+// plain object Alertmanager itself uses.
+type facadeError struct {
+	Error string `json:"error"`
+}
+
+// writeError answers with the facade's JSON error shape; allow adds the
+// Allow header of a 405.
+func (h *Handler) writeError(w http.ResponseWriter, code int, text, allow string) {
+	if allow != "" {
+		w.Header().Set("Allow", allow)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	body, err := json.Marshal(facadeError{Error: text})
+	if err != nil {
+		// A fixed shape cannot fail to marshal; the fallback keeps the
+		// answer well-formed anyway.
+		body = []byte(`{"error":"internal error"}`)
+	}
+	_, _ = w.Write(body)
+}
+
+// responseRecorder captures the status code the handler answered, for the
+// access log and the metric.
+type responseRecorder struct {
+	http.ResponseWriter
+	code int
+}
+
+func (r *responseRecorder) WriteHeader(code int) {
+	r.code = code
+	r.ResponseWriter.WriteHeader(code)
+}
