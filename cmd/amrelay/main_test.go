@@ -212,8 +212,11 @@ telemetry:
 
 func waitHealthy(t *testing.T, url string) {
 	t.Helper()
+	// 30s instead of a tighter bound: the ceiling only has to catch a serve
+	// that never comes up, and a wrong binary still fails its own
+	// assertions; under full-suite load startup can be slow.
 	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		resp, err := client.Get(url)
 		if err == nil {
@@ -225,13 +228,13 @@ func waitHealthy(t *testing.T, url string) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("%s did not become healthy within 10s", url)
+	t.Fatalf("%s did not become healthy within 30s", url)
 }
 
 func assertStatus(t *testing.T, url string, want int) {
 	t.Helper()
 	client := &http.Client{Timeout: time.Second}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		resp, err := client.Get(url)
 		if err == nil {

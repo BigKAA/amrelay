@@ -1087,10 +1087,14 @@ func TestRunStopsPromptlyWithHangingURL(t *testing.T) {
 }
 
 func TestURLSlowerThanTimeoutFails(t *testing.T) {
+	// The ceilings are deliberately wide (the answer comes seconds after the
+	// timeout expires): under full-suite load a slow machine must not be
+	// able to deliver the response before the client timer is serviced,
+	// while a genuinely hung URL (never answering) still fails the poll.
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(3 * time.Second):
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -1098,7 +1102,7 @@ func TestURLSlowerThanTimeoutFails(t *testing.T) {
 
 	reg := prometheus.NewPedanticRegistry()
 	target := testTarget("slow", 15*time.Millisecond, slow.URL)
-	target.Timeout = config.Duration{Duration: 50 * time.Millisecond}
+	target.Timeout = config.Duration{Duration: 500 * time.Millisecond}
 	p, err := New(Options{Config: testConfig(state.ModeClassic, 2, target), Registry: reg})
 	if err != nil {
 		t.Fatalf("New: %v", err)
