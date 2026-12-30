@@ -9,7 +9,12 @@ package dispatcher
 
 import (
 	"encoding/json"
+	"io"
+	"log"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -538,6 +543,113 @@ func TestQAForkDeterministicExceptUUIDIdentity(t *testing.T) {
 	}
 	if string(stripIdentity(firstDTOs)) != string(stripIdentity(secondDTOs)) {
 		t.Errorf("payloads differ beyond the UUID identity:\n%s\n%s", first, second)
+	}
+}
+
+// TestQAForkModeStatusesAndLogsStaySecretFree reruns the phase 4 secret
+// sweep over the fork delivery route: the default Keep client posts the DTO
+// array to /alerts/event and every failure kind - connection refused, 500
+// with a secret body, 401, redirect, bad TLS, garbage accepted body - must
+// keep the API key and the response body out of Statuses() and the captured
+// dispatcher logs. The metrics expose counters and target names only, so
+// they cannot carry either secret.
+func TestQAForkModeStatusesAndLogsStaySecretFree(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	refusedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	server500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, qaSecretBody, http.StatusInternalServerError)
+	}))
+	t.Cleanup(server500.Close)
+	server401 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(server401.Close)
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(redirectTarget.Close)
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget.URL+"/elsewhere", http.StatusFound)
+	}))
+	t.Cleanup(redirect.Close)
+	badTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	// The rejected client handshakes would log TLS errors through the
+	// default ErrorLog on every retry; the rejections are the point of this
+	// stub.
+	badTLS.Config.ErrorLog = log.New(io.Discard, "", 0)
+	t.Cleanup(badTLS.Close)
+	garbage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("<html>qa-fork-secret-body-3312</html>"))
+	}))
+	t.Cleanup(garbage.Close)
+
+	cases := []struct {
+		name     string
+		url      string
+		wantSend bool // true: the batch must be delivered; false: a failure must surface
+	}{
+		{name: "connection refused", url: "http://" + refusedAddr, wantSend: false},
+		{name: "http 500 with body", url: server500.URL, wantSend: false},
+		{name: "http 401", url: server401.URL, wantSend: false},
+		{name: "redirect", url: redirect.URL, wantSend: false},
+		{name: "bad tls", url: badTLS.URL, wantSend: false},
+		{name: "garbage accepted body", url: garbage.URL, wantSend: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := forkRouteConfig(state.ModeFork)
+			cfg.Keep.URL = tc.url
+			cfg.Keep.APIKey = qaAPIKey
+			d, logs := newDispatcher(t, Options{
+				Config:  cfg,
+				Backoff: func(int) time.Duration { return 2 * time.Millisecond },
+			})
+			d.Start()
+			t.Cleanup(cleanupShutdown(d))
+
+			if !d.Enqueue("billing", batch(state.StatusFiring, "fp-fq1", "fp-fq2")) {
+				t.Fatal("enqueue failed")
+			}
+
+			if tc.wantSend {
+				waitForStatus(t, d, "billing", func(s Status) bool { return s.Sent == 2 })
+				s := findStatus(t, d.Statuses(), "billing")
+				if s.LastError != "" {
+					t.Errorf("last error = %q, want empty after a delivery", s.LastError)
+				}
+			} else {
+				waitForStatus(t, d, "billing", func(s Status) bool { return s.LastError != "" })
+			}
+
+			for _, s := range d.Statuses() {
+				if strings.Contains(s.LastError, qaAPIKey) {
+					t.Errorf("Statuses() last error leaks the api key: %q", s.LastError)
+				}
+				if strings.Contains(s.LastError, qaSecretBody) {
+					t.Errorf("Statuses() last error leaks the response body: %q", s.LastError)
+				}
+			}
+			captured := qaRecordsText(logs)
+			if strings.Contains(captured, qaAPIKey) {
+				t.Errorf("dispatcher logs leak the api key:\n%s", captured)
+			}
+			if strings.Contains(captured, qaSecretBody) {
+				t.Errorf("dispatcher logs leak the response body:\n%s", captured)
+			}
+		})
 	}
 }
 
