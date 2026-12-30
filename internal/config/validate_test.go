@@ -79,6 +79,11 @@ func TestValidateProblems(t *testing.T) {
 		{"target name too long", func(c *Config) { c.Targets[0].Name = strings.Repeat("a", 65) }, "name"},
 		{"target without urls", func(c *Config) { c.Targets[0].URLs = nil }, "at least one url"},
 		{"target with non http url", func(c *Config) { c.Targets[0].URLs = []string{"ftp://am.example:9093"} }, "ftp://am.example:9093"},
+		{"target with basic auth and bearer token", func(c *Config) {
+			c.Targets[0].Username = "amrelay"
+			c.Targets[0].Password = "pw"
+			c.Targets[0].BearerToken = "tok"
+		}, "set either basic auth (username, password) or bearer_token, not both"},
 		{"target with hostless url", func(c *Config) { c.Targets[0].URLs = []string{"https://"} }, "https://"},
 		{"duplicate urls in target", func(c *Config) {
 			c.Targets[0].URLs = []string{"https://am.example:9093", "https://am.example:9093"}
@@ -213,6 +218,23 @@ func TestValidateValidVariants(t *testing.T) {
 		cfg.API.Auth.Tokens = []string{"t1"}
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("bearer auth rejected: %v", err)
+		}
+	})
+
+	t.Run("target with only bearer token", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.Targets[0].BearerToken = "tok"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("bearer-only target rejected: %v", err)
+		}
+	})
+
+	t.Run("target with only basic auth", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.Targets[0].Username = "amrelay"
+		cfg.Targets[0].Password = "pw"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("basic-only target rejected: %v", err)
 		}
 	})
 

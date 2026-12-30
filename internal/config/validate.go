@@ -218,6 +218,9 @@ func (c *Config) targetProblems() []string {
 		if t.Timeout.Duration < 0 {
 			p = append(p, fmt.Sprintf("%s: timeout must be positive, got %s", label, t.Timeout))
 		}
+		if t.Username != "" && t.BearerToken != "" {
+			p = append(p, fmt.Sprintf("%s: set either basic auth (username, password) or bearer_token, not both", label))
+		}
 		if t.PollInterval.Duration < 0 {
 			p = append(p, fmt.Sprintf("%s: poll_interval must be positive, got %s", label, t.PollInterval))
 		}

@@ -7,8 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -320,23 +320,23 @@ telemetry:
 	}
 }
 
-// Regression for the first-signal delivery race: main() wires the context
-// through signal.NotifyContext, so the first SIGINT arms ctx.Done() AND lands
-// in runServe's own channel at the same time. When runServe's select woke on
-// ctx.Done() and skipped the signal case, the second-signal fast exit was
-// never armed and the process drained to exit code 0 despite Ctrl+C pressed
-// again. The loop makes that racy first delivery happen repeatedly: without
-// the re-check roughly half of the iterations return 0, so ten runs fail with
-// near certainty.
-func TestServeSignalThroughNotifyContextAlwaysExits130(t *testing.T) {
+// Regression for the real process wiring: dispatch registers the only signal
+// sink of the process, so the first SIGINT deterministically wakes the signal
+// case of runServe and arms the second-signal fast exit, and the second SIGINT
+// lands in the freed buffer slot. This exercises the production path end to
+// end: dispatch with a Background context plus real SIGINTs delivered to the
+// process. The loop repeats the delivery so a wiring regression cannot hide
+// behind one lucky iteration. Signals are process-wide, so this test never
+// runs in parallel with anything else that relies on them.
+func TestServeRealWiringExits130(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
-			runOneNotifyContextIteration(t)
+			runOneRealSignalIteration(t)
 		})
 	}
 }
 
-func runOneNotifyContextIteration(t *testing.T) {
+func runOneRealSignalIteration(t *testing.T) {
 	telemetryPort := reservePort(t)
 	apiPort := reservePort(t)
 	path := writeTempConfig(t, `
@@ -354,14 +354,11 @@ telemetry:
   listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
 `)
 
-	// The same wiring as main(): the context cancels on the very signal that
-	// also lands in runServe's own channel.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT)
-	defer stop()
-
+	// The same wiring as main(): a Background context, so the channel
+	// registered by dispatch is the only signal sink of the process.
 	done := make(chan int, 1)
 	go func() {
-		done <- dispatch(ctx, []string{"--config", path}, io.Discard, io.Discard)
+		done <- dispatch(context.Background(), []string{"--config", path}, io.Discard, io.Discard)
 	}()
 
 	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
@@ -397,14 +394,122 @@ telemetry:
 	}
 }
 
-// Deterministic regression for the first-signal delivery race: main() wires
-// the context through signal.NotifyContext, so one SIGINT makes ctx.Done()
-// and runServe's own channel ready at the same moment and the select may
-// wake on either side. The injected channel reproduces that exactly: both
-// stop sources are ready before the select runs, and the signal sits in the
-// buffered channel when the context branch wins. Without the non-blocking
-// re-check the select picks ctx.Done() about half of the time and the
-// process drains to code 0, so twenty iterations fail with near certainty.
+// The second-signal fast exit cancels the shutdown context through the
+// deferred cancel on its way to exit 130, which makes the api and telemetry
+// Shutdown calls return context.Canceled. That is the fast exit working as
+// designed, so no shutdown warning may carry "context canceled".
+func TestServeSecondSignalFastExitLogsNoContextCanceled(t *testing.T) {
+	telemetryPort := reservePort(t)
+	apiPort := reservePort(t)
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: k
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+shutdown_timeout: 10s
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	// runServe builds its logger on os.Stdout at startup, so capture the
+	// output by swapping os.Stdout for a pipe for the duration of the run.
+	// This test is serial: parallel tests are paused while it runs.
+	pipeR, pipeW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	savedStdout := os.Stdout
+	os.Stdout = pipeW
+	// Restore stdout on every exit path: a fatal in between would leave the
+	// pipe in place for the rest of the package, and later tests would block
+	// once its buffer fills.
+	t.Cleanup(func() {
+		os.Stdout = savedStdout
+		_ = pipeW.Close()
+		_ = pipeR.Close()
+	})
+	captured := make(chan []byte, 1)
+	go func() {
+		data, _ := io.ReadAll(pipeR)
+		captured <- data
+	}()
+
+	sigs := make(chan os.Signal, 2)
+	done := make(chan int, 1)
+	go func() {
+		done <- runServe(context.Background(), sigs, []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
+	waitHealthy(t, telemetryURL+"/healthz")
+
+	// Park an in-flight request on the API server so api.Shutdown cannot
+	// finish before the fast exit cancels the shutdown context: only then
+	// do the warnings this test pins happen at all.
+	parked, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(apiPort))
+	if err != nil {
+		t.Fatalf("park connection: %v", err)
+	}
+	t.Cleanup(func() { _ = parked.Close() })
+	if _, err := parked.Write([]byte("GET / HTTP/1.1\r\nHost: amrelay-test\r\n")); err != nil {
+		t.Fatalf("send partial request: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond) // let the server start reading it
+
+	sigs <- syscall.SIGINT
+	time.Sleep(300 * time.Millisecond)
+	sigs <- syscall.SIGINT
+
+	select {
+	case code := <-done:
+		if code != 130 {
+			t.Fatalf("exit code = %d, want 130", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not exit after the second signal")
+	}
+
+	// Telemetry is the last server the shutdown goroutine stops, and its
+	// Shutdown closes the listener before anything else, so once the port
+	// refuses connections both shutdown warnings (if the bug exists) are
+	// already written. A blind sleep here could restore stdout too early and
+	// pass while the warnings land on the real stdout.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := http.Get(telemetryURL + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if time.Now().After(deadline) {
+				t.Fatal("telemetry listener still open after the fast exit")
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		break
+	}
+	time.Sleep(50 * time.Millisecond) // let the shutdown goroutine return
+	os.Stdout = savedStdout
+	_ = pipeW.Close()
+	out := string(<-captured)
+
+	if strings.Contains(out, "context canceled") {
+		t.Fatalf("the fast exit logged context canceled warnings:\n%s", out)
+	}
+}
+
+// Deterministic check of the combined stop path that still exists: a caller
+// cancels the context and delivers signals at the same moment (orchestrator
+// stop while an operator presses Ctrl+C). The injected channel reproduces
+// that exactly: both stop sources are ready before the select runs, and the
+// first signal sits in the buffered channel when the context branch wins.
+// Without the non-blocking re-check the select wakes on ctx.Done() about half
+// of the time, the second-signal fast exit stays unarmed and the process
+// drains to code 0, so twenty iterations fail with near certainty.
 func TestSecondSignalArmsFastExitWhenContextCancelledToo(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
@@ -450,5 +555,280 @@ telemetry:
 				t.Fatal("serve did not exit")
 			}
 		})
+	}
+}
+
+// The remaining combined path: the context is cancelled first (orchestrator
+// stop) and a SIGINT arrives only afterwards, while the graceful shutdown is
+// already draining. runServe must still stop gracefully with exit code 0 and
+// must not hang: a single late signal has no second-signal fast exit to arm.
+func TestContextCancelledFirstLateSignalStopsGracefully(t *testing.T) {
+	telemetryPort := reservePort(t)
+	apiPort := reservePort(t)
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: k
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+shutdown_timeout: 2s
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	sigs := make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan int, 1)
+	go func() {
+		done <- runServe(ctx, sigs, []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
+	waitHealthy(t, telemetryURL+"/healthz")
+
+	// Cancel first and give runServe time to observe it, so the signal below
+	// arrives strictly after the shutdown started. The outcome is exit 0 for
+	// every interleaving: with one signal in flight even an armed fast exit
+	// still waits for the graceful shutdown to finish.
+	cancel()
+	time.Sleep(200 * time.Millisecond)
+
+	sigs <- syscall.SIGINT
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 for a graceful stop after context cancellation", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not stop after the cancelled context and the late signal")
+	}
+}
+
+// oneAlertJSON is the response of the emulated Alertmanager: one active alert.
+const oneAlertJSON = `[{"labels":{"alertname":"TestAlert","instance":"web-1"},"annotations":{"summary":"s"},"startsAt":"2026-01-01T12:00:00Z","status":{"state":"active","silencedBy":[],"inhibitedBy":[]},"fingerprint":"fp-serve-1"}]`
+
+// newAlertmanagerStub serves a fixed body on every request.
+func newAlertmanagerStub(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// findMetricSample returns the value of the sample line that starts with the
+// given metric name and labels in the Prometheus text format; found is false
+// when no such line exists.
+func findMetricSample(body, nameAndLabels string) (value float64, found bool) {
+	prefix := nameAndLabels + " "
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return 0, false
+		}
+		return v, true
+	}
+	return 0, false
+}
+
+// fetchMetricsBody fetches the /metrics output, retrying until the server
+// answers.
+func fetchMetricsBody(t *testing.T, url string) string {
+	t.Helper()
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(url)
+		if err == nil {
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr == nil && resp.StatusCode == http.StatusOK {
+				return string(body)
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("%s did not answer within 10s", url)
+	return ""
+}
+
+// waitMetricSample fetches /metrics until the sample with the given name and
+// labels exists and pred accepts its value.
+func waitMetricSample(t *testing.T, url, nameAndLabels string, pred func(float64) bool) float64 {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var body string
+	for time.Now().Before(deadline) {
+		body = fetchMetricsBody(t, url)
+		if v, ok := findMetricSample(body, nameAndLabels); ok && pred(v) {
+			return v
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("metric %q did not reach the expected value within 10s; last body:\n%s", nameAndLabels, body)
+	return 0
+}
+
+// The poller runs inside serve: its first poll is immediate and the FR-O1
+// per-target metrics appear on the telemetry /metrics endpoint.
+func TestServeRunsPollerAndExposesMetrics(t *testing.T) {
+	telemetryPort := reservePort(t)
+	apiPort := reservePort(t)
+	am := newAlertmanagerStub(t, oneAlertJSON)
+
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: keep-secret-value
+targets:
+  - name: billing
+    urls: ["`+am.URL+`"]
+    poll_interval: 20ms
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() {
+		done <- dispatch(ctx, []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
+	waitHealthy(t, telemetryURL+"/healthz")
+
+	if v := waitMetricSample(t, telemetryURL+"/metrics", `amrelay_up{target="billing"}`, func(v float64) bool { return v == 1 }); v != 1 {
+		t.Fatalf("amrelay_up = %v, want 1 after the first poll", v)
+	}
+	if v := waitMetricSample(t, telemetryURL+"/metrics", `amrelay_poll_total{result="success",target="billing"}`, func(v float64) bool { return v >= 1 }); v < 1 {
+		t.Fatalf("amrelay_poll_total{result=success} = %v, want at least 1", v)
+	}
+	if v := waitMetricSample(t, telemetryURL+"/metrics", `amrelay_poll_duration_seconds_count{target="billing"}`, func(v float64) bool { return v >= 1 }); v < 1 {
+		t.Fatalf("amrelay_poll_duration_seconds_count = %v, want at least 1", v)
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serve exit code = %d, want 0", code)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("serve did not stop after context cancellation")
+	}
+}
+
+// A hanging Alertmanager must not delay the stop: the poller requests are
+// bound to the poller context, so cancellation aborts the in-flight poll and
+// serve exits well under the 10s request timeout.
+func TestServeStopsPromptlyWhenTargetHangs(t *testing.T) {
+	telemetryPort := reservePort(t)
+	apiPort := reservePort(t)
+	arrived := make(chan struct{}, 1)
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(8 * time.Second):
+		}
+	}))
+	t.Cleanup(hang.Close)
+
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: keep-secret-value
+targets:
+  - name: billing
+    urls: ["`+hang.URL+`"]
+    poll_interval: 20ms
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() {
+		done <- dispatch(ctx, []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
+	waitHealthy(t, telemetryURL+"/healthz")
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the poller never reached the hanging Alertmanager")
+	}
+
+	cancel()
+	start := time.Now()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serve exit code = %d, want 0", code)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("serve took %s to stop; the hanging poll must be cancelled through the poller context", elapsed)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("serve did not stop after context cancellation")
+	}
+}
+
+// A target the poller cannot build (basic auth without a password passes
+// configuration validation but the Alertmanager client rejects it) fails
+// serve with exit code 1 after shutting the servers down.
+func TestServePollerFailureExitsWithOne(t *testing.T) {
+	telemetryPort := reservePort(t)
+	apiPort := reservePort(t)
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: keep-secret-value
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+    username: ops
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	done := make(chan int, 1)
+	go func() {
+		done <- dispatch(context.Background(), []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("serve exit code = %d, want 1 when the poller cannot be built", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not exit after the poller failure")
 	}
 }

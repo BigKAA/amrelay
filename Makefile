@@ -7,6 +7,7 @@
 #   make vet            - run go vet
 #   make test           - run tests with race detection
 #   make test-coverage  - run tests with a coverage report
+#   make test-integration - integration test against a real Alertmanager container
 #   make lint           - run golangci-lint
 #   make fmt            - format code with goimports and gofmt
 #   make docker         - build a multi-arch image into an OCI archive (PUSH=1 to publish)
@@ -35,8 +36,19 @@ LINT_CACHE_VOLUME = amrelay-go-cache-lint
 GO_IMAGE   = golang:$(GO_VERSION)
 LINT_IMAGE = golangci/golangci-lint:$(LINT_VERSION)
 
+# Alertmanager used by test-integration (override to test another version)
+ALERTMANAGER_IMAGE ?= prom/alertmanager:v0.35.1
+
+# Tiny image for the readiness probe of test-integration (busybox wget)
+PROBE_IMAGE ?= busybox:stable
+
 # Container name prefix
 CN = amrelay
+
+# Integration test: dedicated network and the base URL of the Alertmanager
+# container inside it (user-defined networks resolve container names)
+INTEGRATION_NETWORK = amrelay-it
+INTEGRATION_URL     = http://$(CN)-it-alertmanager:9093
 
 # Remove the previous container (if left over after an interruption)
 define remove_old
@@ -44,14 +56,16 @@ define remove_old
 endef
 
 # Common docker run flags
+# CURDIR (not PWD) is used so `make -C /path/to/repo` from another directory
+# still mounts the Makefile's directory into the container.
 DOCKER_RUN = docker run --rm \
-	-v $(PWD):/workspace \
+	-v $(CURDIR):/workspace \
 	-v $(GO_MOD_VOLUME):/go/pkg/mod \
 	-v $(GO_BUILD_VOLUME):/root/.cache/go-build \
 	-w /workspace \
 	-e GOFLAGS=-buildvcs=false
 
-.PHONY: pull build vet test test-coverage lint fmt docker docker-load clean help
+.PHONY: pull build vet test test-coverage test-integration lint fmt docker docker-load clean help
 
 ## build: compile all packages
 # The output is written into /tmp inside the container, outside the mounted
@@ -80,11 +94,52 @@ test-coverage:
 	$(DOCKER_RUN) --name $(CN)-coverage $(GO_IMAGE) \
 		sh -c 'go test -race -count=1 -coverprofile=/tmp/coverage.out ./... && go tool cover -func=/tmp/coverage.out'
 
+## test-integration: run the integration test against a real Alertmanager container
+# Starts a disposable Alertmanager on the dedicated amrelay-it network, waits
+# until GET /-/ready answers 200, then runs the integration-tagged tests
+# against it. The container and the network are always removed afterwards -
+# also when the test fails or the run is interrupted - and a failing test
+# fails the target with the test's exit status. The Go readiness-wait inside
+# the test covers the same race for CI service containers.
+test-integration:
+	$(call remove_old,it-alertmanager)
+	$(call remove_old,test-integration)
+	docker network rm $(INTEGRATION_NETWORK) 2>/dev/null || true
+	docker network create $(INTEGRATION_NETWORK)
+	sh -c '\
+		set -e; \
+		cleanup() { \
+			docker rm -f $(CN)-it-alertmanager $(CN)-test-integration 2>/dev/null || true; \
+			docker network rm $(INTEGRATION_NETWORK) 2>/dev/null || true; \
+		}; \
+		trap "exit 130" INT; \
+		trap "exit 143" TERM; \
+		trap "rc=\$$?; cleanup; exit \$$rc" EXIT; \
+		docker run -d --name $(CN)-it-alertmanager \
+			--network $(INTEGRATION_NETWORK) \
+			--restart no \
+			$(ALERTMANAGER_IMAGE) 1>/dev/null; \
+		tries=0; \
+		until docker run --rm --network $(INTEGRATION_NETWORK) $(PROBE_IMAGE) \
+			wget -q -O /dev/null $(INTEGRATION_URL)/-/ready; do \
+			tries=$$((tries + 1)); \
+			if [ "$$tries" -ge 30 ]; then \
+				echo "Alertmanager at $(INTEGRATION_URL) did not become ready in time" >&2; \
+				exit 1; \
+			fi; \
+			sleep 1; \
+		done; \
+		$(DOCKER_RUN) --network $(INTEGRATION_NETWORK) \
+			-e AMRELAY_TEST_ALERTMANAGER_URL=$(INTEGRATION_URL) \
+			--name $(CN)-test-integration \
+			$(GO_IMAGE) \
+			go test -race -count=1 -tags=integration ./internal/alertmanager -run "^TestIntegration" -v'
+
 ## lint: static analysis with golangci-lint
 lint:
 	$(call remove_old,lint)
 	docker run --rm --name $(CN)-lint \
-		-v $(PWD):/workspace \
+		-v $(CURDIR):/workspace \
 		-v $(LINT_CACHE_VOLUME):/root/.cache \
 		-w /workspace \
 		-e GOFLAGS=-buildvcs=false \
@@ -123,11 +178,15 @@ docker-load:
 pull:
 	docker pull $(GO_IMAGE)
 	docker pull $(LINT_IMAGE)
+	docker pull $(ALERTMANAGER_IMAGE)
+	docker pull $(PROBE_IMAGE)
 	docker pull gcr.io/distroless/static-debian12:nonroot
 	@echo ""
 	@echo "Images pulled:"
 	@echo "  $(GO_IMAGE)   - build, test, vet, fmt"
 	@echo "  $(LINT_IMAGE) - lint"
+	@echo "  $(ALERTMANAGER_IMAGE) - test-integration"
+	@echo "  $(PROBE_IMAGE) - test-integration readiness probe"
 	@echo "  gcr.io/distroless/static-debian12:nonroot - runtime base image"
 
 ## clean: remove Docker volumes with caches
