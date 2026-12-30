@@ -13,8 +13,9 @@
 // preserved.
 //
 // Payloads: BuildClassic renders the Alertmanager webhook message for the
-// classic mode (FR-C2, FR-C3); fork mode gets its own builder in a later
-// phase and reuses the same delivery machinery through Options.Build.
+// classic mode (FR-C2, FR-C3); BuildFork renders the Keep-native DTO list
+// for the fork mode (FR-F2, FR-F3, FR-F4). New binds one builder and one
+// sender method per relay mode; Options.Build overrides the builder only.
 package dispatcher
 
 import (

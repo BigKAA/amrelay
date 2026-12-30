@@ -7,6 +7,7 @@
 package dispatcher
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,6 +18,8 @@ import (
 	"time"
 
 	"github.com/BigKAA/amrelay/internal/alertmanager"
+	"github.com/BigKAA/amrelay/internal/config"
+	"github.com/BigKAA/amrelay/internal/keep"
 	"github.com/BigKAA/amrelay/internal/state"
 )
 
@@ -133,7 +136,7 @@ func TestForkConformance(t *testing.T) {
 func TestForkConformanceSkippedList(t *testing.T) {
 	t.Parallel()
 	doc := loadForkFixtures(t)
-	var names []string
+	names := make([]string, 0, len(doc.Skipped))
 	for _, shoot := range doc.Skipped {
 		names = append(names, shoot.Name)
 		if shoot.Error == "" {
@@ -771,5 +774,125 @@ func TestBuildForkSeverityTable(t *testing.T) {
 				t.Errorf("severity = %v, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// routeSender records the deliveries per sender method, so the route tests
+// can tell SendPrometheusEvent from SendGenericEvent and read the bodies.
+type routeSender struct {
+	prometheus int
+	generic    int
+	bodies     []string
+}
+
+func (s *routeSender) SendPrometheusEvent(_ context.Context, _ keep.Provider, body []byte) error {
+	s.prometheus++
+	s.bodies = append(s.bodies, string(body))
+	return nil
+}
+
+func (s *routeSender) SendGenericEvent(_ context.Context, _ keep.Provider, body []byte) error {
+	s.generic++
+	s.bodies = append(s.bodies, string(body))
+	return nil
+}
+
+// forkRouteConfig builds a one-target configuration in the given mode.
+func forkRouteConfig(mode string) *config.Config {
+	cfg := testConfig("http://keep.example:8080", 10, "billing")
+	cfg.Mode = mode
+	cfg.Targets[0].Keep = config.TargetKeep{ProviderID: "prov-fork", ProviderName: "Prometheus Prod"}
+	return cfg
+}
+
+// TestNewRoutesDeliveryByMode checks the route selection of New: classic
+// sends BuildClassic payloads through SendPrometheusEvent, fork sends
+// BuildFork payloads through SendGenericEvent.
+func TestNewRoutesDeliveryByMode(t *testing.T) {
+	t.Parallel()
+
+	t.Run("classic uses the webhook route", func(t *testing.T) {
+		t.Parallel()
+		sender := &routeSender{}
+		d, _ := newDispatcher(t, Options{
+			Config:    forkRouteConfig(state.ModeClassic),
+			NewSender: func(config.Target) (Sender, error) { return sender, nil },
+		})
+		d.Start()
+		t.Cleanup(cleanupShutdown(d))
+		if !d.Enqueue("billing", batch(state.StatusFiring, "fp-1")) {
+			t.Fatal("enqueue failed")
+		}
+		waitForStatus(t, d, "billing", func(s Status) bool { return s.Sent == 1 })
+		if sender.prometheus != 1 || sender.generic != 0 {
+			t.Errorf("prometheus = %d, generic = %d, want 1 and 0", sender.prometheus, sender.generic)
+		}
+		// The recorded call carries a webhook body, not a DTO array.
+		if len(sender.bodies) != 1 {
+			t.Fatalf("recorded bodies = %d, want 1", len(sender.bodies))
+		}
+		body := sender.bodies[0]
+		if !strings.Contains(body, `"alerts":`) || strings.Contains(body, `"sourceLabels":`) {
+			t.Errorf("classic body %s is not a webhook payload", body)
+		}
+	})
+
+	t.Run("fork uses the generic route", func(t *testing.T) {
+		t.Parallel()
+		sender := &routeSender{}
+		d, _ := newDispatcher(t, Options{
+			Config:    forkRouteConfig(state.ModeFork),
+			NewSender: func(config.Target) (Sender, error) { return sender, nil },
+		})
+		d.Start()
+		t.Cleanup(cleanupShutdown(d))
+		if !d.Enqueue("billing", batch(state.StatusFiring, "fp-1")) {
+			t.Fatal("enqueue failed")
+		}
+		waitForStatus(t, d, "billing", func(s Status) bool { return s.Sent == 1 })
+		if sender.generic != 1 || sender.prometheus != 0 {
+			t.Errorf("generic = %d, prometheus = %d, want 1 and 0", sender.generic, sender.prometheus)
+		}
+		// The recorded call carries a DTO array body, not a webhook message.
+		if len(sender.bodies) != 1 {
+			t.Fatalf("recorded bodies = %d, want 1", len(sender.bodies))
+		}
+		body := sender.bodies[0]
+		if !strings.Contains(body, `"sourceLabels":`) || strings.Contains(body, `"alerts":`) {
+			t.Errorf("fork body %s is not a DTO array", body)
+		}
+	})
+
+	t.Run("unknown mode is rejected", func(t *testing.T) {
+		t.Parallel()
+		if _, err := New(Options{Config: forkRouteConfig("mirror")}); err == nil {
+			t.Fatal("New accepted an unknown relay mode")
+		} else if !strings.Contains(err.Error(), "unknown relay mode") {
+			t.Errorf("err = %v, want it to name the mode problem", err)
+		}
+	})
+}
+
+// TestBuildOverrideKeepsRouteBoundToMode pins that Options.Build replaces
+// the builder only: the sender method stays the one the mode selected.
+func TestBuildOverrideKeepsRouteBoundToMode(t *testing.T) {
+	t.Parallel()
+	sender := &routeSender{}
+	const override = `{"custom":"payload"}`
+	d, _ := newDispatcher(t, Options{
+		Config: forkRouteConfig(state.ModeFork),
+		Build: func([]state.Event) ([]byte, error) {
+			return []byte(override), nil
+		},
+		NewSender: func(config.Target) (Sender, error) { return sender, nil },
+	})
+	d.Start()
+	t.Cleanup(cleanupShutdown(d))
+	if !d.Enqueue("billing", batch(state.StatusFiring, "fp-1")) {
+		t.Fatal("enqueue failed")
+	}
+	waitForStatus(t, d, "billing", func(s Status) bool { return s.Sent == 1 })
+	if sender.generic != 1 || sender.prometheus != 0 {
+		t.Errorf("generic = %d, prometheus = %d, want the override sent through the fork route", sender.generic, sender.prometheus)
 	}
 }

@@ -525,6 +525,14 @@ type callCountingSender struct {
 }
 
 func (s *callCountingSender) SendPrometheusEvent(_ context.Context, _ keep.Provider, body []byte) error {
+	return s.count(body)
+}
+
+func (s *callCountingSender) SendGenericEvent(_ context.Context, _ keep.Provider, body []byte) error {
+	return s.count(body)
+}
+
+func (s *callCountingSender) count(body []byte) error {
 	s.mu.Lock()
 	s.calls++
 	s.bytes += int64(len(body))

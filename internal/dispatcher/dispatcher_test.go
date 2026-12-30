@@ -70,7 +70,9 @@ type fakeCall struct {
 
 // funcSender delegates every send to fn and records the calls. fn receives
 // the request context (a well-behaved fake aborts on ctx.Done) and the
-// one-based attempt number for this sender.
+// one-based attempt number for this sender. Both sender methods record the
+// same way: the dispatcher tests assert on bodies and providers, and the
+// route under test decides which method carries them.
 type funcSender struct {
 	mu    sync.Mutex
 	calls []fakeCall
@@ -78,6 +80,14 @@ type funcSender struct {
 }
 
 func (s *funcSender) SendPrometheusEvent(ctx context.Context, p keep.Provider, body []byte) error {
+	return s.record(ctx, p, body)
+}
+
+func (s *funcSender) SendGenericEvent(ctx context.Context, p keep.Provider, body []byte) error {
+	return s.record(ctx, p, body)
+}
+
+func (s *funcSender) record(ctx context.Context, p keep.Provider, body []byte) error {
 	s.mu.Lock()
 	attempt := len(s.calls) + 1
 	s.calls = append(s.calls, fakeCall{provider: p, body: string(body)})
