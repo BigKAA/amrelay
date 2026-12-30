@@ -556,6 +556,83 @@ func TestQueueOverflowDuringOutageThenDrain(t *testing.T) {
 	}
 }
 
+// TestQueueOverflowDropStreakLogging pins the drop-side failure streak: the
+// first drop of a queue-full streak logs at Warn, the next drops at Debug
+// instead of repeating the warning on every poll, and one Info line closes
+// the streak when the queue has room again - mirroring the send path.
+func TestQueueOverflowDropStreakLogging(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig("http://keep.example:8080", 3, "billing")
+	proceed := make(chan struct{})
+	sender := &funcSender{fn: func(ctx context.Context, attempt int, _ string) error {
+		if attempt == 1 {
+			// Hold the head batch in flight until the streak is observed.
+			select {
+			case <-proceed:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}}
+	d, logs := newDispatcher(t, Options{
+		Config: cfg,
+		NewSender: func(_ config.Target) (Sender, error) {
+			return sender, nil
+		},
+		Backoff: func(int) time.Duration { return time.Millisecond },
+	})
+	d.Start()
+	t.Cleanup(cleanupShutdown(d))
+
+	// The worker popped the head batch and is blocked inside the first
+	// attempt; the queue is empty and takes three more events.
+	if !d.Enqueue("billing", batch(state.StatusFiring, "fp-1")) {
+		t.Fatal("enqueue batch 1 failed")
+	}
+	waitUntil(t, "the first send attempt", func() bool { return len(sender.recorded()) == 1 })
+	for _, fp := range []string{"fp-2", "fp-3", "fp-4"} {
+		if !d.Enqueue("billing", batch(state.StatusFiring, fp)) {
+			t.Fatalf("enqueue %s failed", fp)
+		}
+	}
+
+	// Three consecutive drops while the queue stays full: exactly one Warn
+	// for the streak, the next two at Debug.
+	for _, fp := range []string{"fp-x1", "fp-x2", "fp-x3"} {
+		if d.Enqueue("billing", batch(state.StatusFiring, fp)) {
+			t.Errorf("overflow batch %s was accepted, want dropped", fp)
+		}
+	}
+	if logs.count(slog.LevelWarn, "event queue is full; dropping the batch") != 1 {
+		t.Errorf("queue-full warnings = %d, want 1 for the first drop of the streak",
+			logs.count(slog.LevelWarn, "event queue is full; dropping the batch"))
+	}
+	if logs.count(slog.LevelDebug, "event queue is still full; dropping the batch") != 2 {
+		t.Errorf("queue-full debug logs = %d, want 2 for the later drops of the streak",
+			logs.count(slog.LevelDebug, "event queue is still full; dropping the batch"))
+	}
+	if logs.count(slog.LevelInfo, "event queue has room again") != 0 {
+		t.Errorf("queue-recovered info logs = %d, want 0 while the queue is still full",
+			logs.count(slog.LevelInfo, "event queue has room again"))
+	}
+
+	// The queue drains below capacity; the next accepted batch closes the
+	// streak with exactly one Info line.
+	close(proceed)
+	waitForStatus(t, d, "billing", func(s Status) bool { return s.Sent == 4 && s.QueueDepth == 0 })
+	if !d.Enqueue("billing", batch(state.StatusFiring, "fp-after")) {
+		t.Fatal("enqueue after the drain failed")
+	}
+	waitForStatus(t, d, "billing", func(s Status) bool { return s.Sent == 5 })
+	if logs.count(slog.LevelInfo, "event queue has room again") != 1 {
+		t.Errorf("queue-recovered info logs = %d, want 1 after the queue drained", logs.count(slog.LevelInfo, "event queue has room again"))
+	}
+	if logs.count(slog.LevelWarn, "event queue is full; dropping the batch") != 1 {
+		t.Errorf("queue-full warnings = %d, want still 1", logs.count(slog.LevelWarn, "event queue is full; dropping the batch"))
+	}
+}
+
 // TestTargetsAreIndependent checks that a target whose Keep keeps failing
 // does not block another target.
 func TestTargetsAreIndependent(t *testing.T) {

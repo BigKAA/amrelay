@@ -93,13 +93,14 @@ type targetWorker struct {
 
 	// mu guards the queue and the fields below it. It is never held during a
 	// send or a backoff wait.
-	mu        sync.Mutex
-	cond      *sync.Cond
-	queue     batchQueue
-	depth     int // events currently queued
-	stopping  bool
-	lastSend  time.Time // time of the last successful send; zero before it
-	lastError string    // text of the last failed attempt; empty after success
+	mu         sync.Mutex
+	cond       *sync.Cond
+	queue      batchQueue
+	depth      int // events currently queued
+	stopping   bool
+	dropStreak int       // queue-full drops since the last accepted batch
+	lastSend   time.Time // time of the last successful send; zero before it
+	lastError  string    // text of the last failed attempt; empty after success
 
 	// Event counters, readable without locks (FR-O5). sent/failed/retries
 	// are mutated by the worker goroutine, dropped also by Enqueue.
@@ -285,9 +286,22 @@ func (d *Dispatcher) Enqueue(target string, batch []state.Event) bool {
 	if w.depth > 0 && w.depth+len(batch) > w.queueSize {
 		w.dropped.Add(int64(len(batch)))
 		w.metrics.addDropped(w.name, len(batch))
-		w.logger.Warn("event queue is full; dropping the batch",
+		// The drop streak mirrors the failure streak of the send path: the
+		// first drop of a streak logs at Warn, repeats at Debug, and one Info
+		// line closes the streak when the queue has room again.
+		w.dropStreak++
+		if w.dropStreak == 1 {
+			w.logger.Warn("event queue is full; dropping the batch",
+				"target", w.name, "events", len(batch), "queue_depth", w.depth, "queue_size", w.queueSize)
+			return false
+		}
+		w.logger.Debug("event queue is still full; dropping the batch",
 			"target", w.name, "events", len(batch), "queue_depth", w.depth, "queue_size", w.queueSize)
 		return false
+	}
+	if w.dropStreak > 0 {
+		w.logger.Info("event queue has room again", "target", w.name, "drops", w.dropStreak)
+		w.dropStreak = 0
 	}
 	w.queue.push(batch)
 	w.depth += len(batch)
