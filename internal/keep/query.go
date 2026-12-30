@@ -1,0 +1,214 @@
+package keep
+
+// query.go reads the alerts Keep currently holds for one provider:
+// POST {base}/alerts/query with a CEL filter (the query endpoint behind
+// FR-R1). The reconciliation of a later phase uses it to find the alerts
+// that Keep still shows as active while Alertmanager no longer reports
+// them.
+//
+// The endpoint answers 200 even when its database lookup fails internally
+// (an empty result instead of an error). That is safe for reconciliation:
+// orphans are computed as Keep minus Alertmanager, so an empty Keep set
+// simply produces no events.
+//
+// Error discipline is the same as for the event endpoints: a non-2xx answer
+// becomes an *HTTPError carrying only the status code, decode errors name
+// only the JSON problem, and no error text ever carries the API key or a
+// body excerpt.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// queryPath is the alert query endpoint, appended to the configured base URL.
+const queryPath = "/alerts/query"
+
+// queryBodyLimit caps the size of one query answer. A page of 1000 alerts is
+// a few MiB at worst; 64 MiB leaves generous headroom while keeping a broken
+// or hostile endpoint from exhausting memory.
+const queryBodyLimit = 64 << 20 // 64 MiB
+
+// ActiveAlertsCEL builds the CEL filter for the active alerts of one
+// provider: the statuses Keep treats as active. The status membership is
+// deliberately expressed with `in [...]`, which validates on both classic
+// Keep and the fork (a comparison against the status enum alone does not).
+// There is no deleted/dismissed filter on purpose: resolving a dismissed or
+// deleted orphan is correct and harmless.
+//
+// The provider id is escaped as a CEL string literal (strconv.Quote output is
+// valid CEL), so ids with quotes, backslashes or control characters cannot
+// change the meaning of the expression.
+func ActiveAlertsCEL(providerID string) string {
+	const statuses = `["firing", "suppressed", "acknowledged"]`
+	return "providerId == " + strconv.Quote(providerID) + " && status in " + statuses
+}
+
+// Alert is the subset of Keep's AlertDto the reconciliation needs. Times stay
+// as RFC 3339 strings: the reconstructed alert parses them lazily and a
+// malformed timestamp must not fail the whole page.
+type Alert struct {
+	// Fingerprint is the relayed fingerprint (the identity Keep deduplicates
+	// on). Empty fingerprints are dropped by ActiveAlerts.
+	Fingerprint string `json:"fingerprint"`
+	// Status is the Keep status: firing, suppressed or acknowledged here.
+	Status string `json:"status"`
+	// Labels is the final label set as stored: in classic mode exactly what
+	// amrelay sent, in fork mode the lowercased final set.
+	Labels map[string]string `json:"labels"`
+	// Annotations as stored.
+	Annotations map[string]string `json:"annotations"`
+	// StartsAt and EndsAt are RFC 3339 strings or null.
+	StartsAt *string `json:"startsAt"`
+	EndsAt   *string `json:"endsAt"`
+	// GeneratorURL is a top-level extra in classic mode (null in fork mode;
+	// the fork keeps it inside payload).
+	GeneratorURL string `json:"generatorURL"`
+	// Payload is the raw payload object Keep stored: in classic mode the
+	// Alertmanager webhook alert amrelay sent, in fork mode the small fork
+	// payload. Only startsAt and generatorURL are read from it, as the
+	// fallbacks of the reconstruction.
+	Payload json.RawMessage `json:"payload"`
+	// SourceLabels and SourceFingerprint are set in fork mode (the originals
+	// behind the configured labels); both are absent in classic mode.
+	SourceLabels      map[string]string `json:"sourceLabels"`
+	SourceFingerprint string            `json:"sourceFingerprint"`
+}
+
+// QueryPage is one page of the query answer.
+type QueryPage struct {
+	Limit   int     `json:"limit"`
+	Offset  int     `json:"offset"`
+	Count   int     `json:"count"` // total across all pages
+	Results []Alert `json:"results"`
+}
+
+// QueryAlerts runs one query page: POST {base}/alerts/query with the CEL
+// filter and the paging window. A 2xx answer decodes into QueryPage; every
+// other status returns an *HTTPError that classifies through Retryable.
+func (c *Client) QueryAlerts(ctx context.Context, cel string, limit, offset int) (*QueryPage, error) {
+	body, err := json.Marshal(queryRequest{CEL: cel, Limit: limit, Offset: offset})
+	if err != nil {
+		return nil, fmt.Errorf("keep: render query request: %w", err)
+	}
+	req, err := c.newQueryRequest(ctx, body)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		// url.Error already names the URL and wraps the cause (timeout,
+		// canceled context, connection refused); it carries no secrets.
+		return nil, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainBytes))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		// Deliberately without the body: error texts end up on the
+		// unauthenticated status endpoint.
+		return nil, &HTTPError{StatusCode: resp.StatusCode}
+	}
+	// Read with a limit first: an oversized answer is refused before any
+	// decode attempt, so a broken endpoint cannot exhaust memory through the
+	// reconciliation loop.
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, queryBodyLimit+1))
+	if err != nil {
+		return nil, fmt.Errorf("keep: read query answer: %w", err)
+	}
+	if int64(len(raw)) > queryBodyLimit {
+		return nil, errors.New("keep: query answer exceeds the response size limit")
+	}
+	page := &QueryPage{}
+	if err := json.Unmarshal(raw, page); err != nil {
+		// Only the JSON problem is named; the body itself never lands in an
+		// error text.
+		return nil, fmt.Errorf("keep: decode query answer: %w", err)
+	}
+	return page, nil
+}
+
+// queryRequest is the request body of the query endpoint.
+type queryRequest struct {
+	CEL    string `json:"cel"`
+	Limit  int    `json:"limit"`
+	Offset int    `json:"offset"`
+}
+
+// newQueryRequest builds the POST request with the same fixed headers as the
+// event requests.
+func (c *Client) newQueryRequest(ctx context.Context, body []byte) (*http.Request, error) {
+	target, err := buildQueryURL(c.baseURL)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-API-KEY", c.apiKey)
+	if c.userAgent != "" {
+		req.Header.Set("User-Agent", c.userAgent)
+	}
+	return req, nil
+}
+
+// buildQueryURL renders <base><queryPath>, keeping a path prefix of the base
+// URL. The query endpoint takes no query parameters.
+func buildQueryURL(base string) (string, error) {
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", fmt.Errorf("keep: cannot parse url: %w", err)
+	}
+	u.Path = strings.TrimSuffix(u.Path, "/") + queryPath
+	return u.String(), nil
+}
+
+// ActiveAlerts fetches every active alert of one provider: it pages through
+// the query endpoint, de-duplicates by fingerprint (the server sorts by time,
+// so rows can shift between pages; the first occurrence wins) and drops
+// entries with an empty fingerprint. Cancellation of the context surfaces as
+// the returned error.
+func (c *Client) ActiveAlerts(ctx context.Context, providerID string) ([]Alert, error) {
+	const (
+		pageSize = 1000 // the server default; one row per alert
+		maxPages = 100  // defensive cap: 100k alerts is far beyond any real provider
+	)
+	cel := ActiveAlertsCEL(providerID)
+	seen := make(map[string]struct{})
+	var out []Alert
+	for page := 0; page < maxPages; page++ {
+		offset := page * pageSize
+		pg, err := c.QueryAlerts(ctx, cel, pageSize, offset)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range pg.Results {
+			if a.Fingerprint == "" {
+				continue
+			}
+			if _, dup := seen[a.Fingerprint]; dup {
+				continue
+			}
+			seen[a.Fingerprint] = struct{}{}
+			out = append(out, a)
+		}
+		// Stop on an empty or short page, or when the window reached the
+		// total count.
+		if len(pg.Results) < pageSize || offset+len(pg.Results) >= pg.Count {
+			return out, nil
+		}
+	}
+	return nil, fmt.Errorf("keep: the active alert query of provider %q needs more than %d pages; aborting", providerID, maxPages)
+}

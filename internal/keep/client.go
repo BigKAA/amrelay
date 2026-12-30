@@ -1,5 +1,6 @@
 // Package keep implements the client for the centralized Keep instance:
-// one POST per alert batch to one of the two alert ingestion endpoints.
+// one POST per alert batch to one of the two alert ingestion endpoints, and
+// the alert query endpoint the reconciliation reads (query.go).
 //
 // Classic mode posts the Alertmanager webhook message to
 // {base}/alerts/event/prometheus; Keep formats every entry of its alerts
