@@ -394,6 +394,91 @@ telemetry:
 	}
 }
 
+// The second-signal fast exit cancels the shutdown context through the
+// deferred cancel on its way to exit 130, which makes the api and telemetry
+// Shutdown calls return context.Canceled. That is the fast exit working as
+// designed, so no shutdown warning may carry "context canceled".
+func TestServeSecondSignalFastExitLogsNoContextCanceled(t *testing.T) {
+	telemetryPort := reservePort(t)
+	apiPort := reservePort(t)
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: k
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+shutdown_timeout: 10s
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	// runServe builds its logger on os.Stdout at startup, so capture the
+	// output by swapping os.Stdout for a pipe for the duration of the run.
+	// This test is serial: parallel tests are paused while it runs.
+	pipeR, pipeW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	savedStdout := os.Stdout
+	os.Stdout = pipeW
+	captured := make(chan []byte, 1)
+	go func() {
+		data, _ := io.ReadAll(pipeR)
+		captured <- data
+	}()
+
+	sigs := make(chan os.Signal, 2)
+	done := make(chan int, 1)
+	go func() {
+		done <- runServe(context.Background(), sigs, []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
+	waitHealthy(t, telemetryURL+"/healthz")
+
+	// Park an in-flight request on the API server so api.Shutdown cannot
+	// finish before the fast exit cancels the shutdown context: only then
+	// do the warnings this test pins happen at all.
+	parked, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(apiPort))
+	if err != nil {
+		t.Fatalf("park connection: %v", err)
+	}
+	t.Cleanup(func() { _ = parked.Close() })
+	if _, err := parked.Write([]byte("GET / HTTP/1.1\r\nHost: amrelay-test\r\n")); err != nil {
+		t.Fatalf("send partial request: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond) // let the server start reading it
+
+	sigs <- syscall.SIGINT
+	time.Sleep(300 * time.Millisecond)
+	sigs <- syscall.SIGINT
+
+	select {
+	case code := <-done:
+		if code != 130 {
+			t.Fatalf("exit code = %d, want 130", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not exit after the second signal")
+	}
+
+	// The shutdown goroutine logs right after the deferred cancel, so give
+	// it a moment before restoring stdout and reading what was captured.
+	time.Sleep(500 * time.Millisecond)
+	os.Stdout = savedStdout
+	_ = pipeW.Close()
+	out := string(<-captured)
+	_ = pipeR.Close()
+
+	if strings.Contains(out, "context canceled") {
+		t.Fatalf("the fast exit logged context canceled warnings:\n%s", out)
+	}
+}
+
 // Deterministic check of the combined stop path that still exists: a caller
 // cancels the context and delivers signals at the same moment (orchestrator
 // stop while an operator presses Ctrl+C). The injected channel reproduces

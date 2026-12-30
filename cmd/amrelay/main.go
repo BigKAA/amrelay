@@ -232,8 +232,6 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	// Wait for the first stop request: context cancellation (orchestrators,
 	// tests) or SIGINT/SIGTERM (operators) delivered through the channel
 	// registered by dispatch.
-	sigs := signals
-
 	signalled := false
 	select {
 	case <-ctx.Done():
@@ -245,11 +243,11 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		// tests) finds nothing in the channel and keeps the drain-to-completion
 		// contract.
 		select {
-		case <-sigs:
+		case <-signals:
 			signalled = true
 		default:
 		}
-	case <-sigs:
+	case <-signals:
 		signalled = true
 	}
 
@@ -275,10 +273,13 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 				logger.Warn("poller did not stop within the shutdown budget")
 			}
 		}
-		if err := api.Shutdown(shutdownCtx); err != nil {
+		if err := api.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+			// context.Canceled is not a failure: the second-signal fast exit
+			// cancels this context through the deferred cancel on its way to
+			// exit 130, and that must stay quiet.
 			logger.Warn("api server shutdown", "error", err)
 		}
-		if err := telemetry.Shutdown(shutdownCtx); err != nil {
+		if err := telemetry.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
 			logger.Warn("telemetry server shutdown", "error", err)
 		}
 	}()
@@ -289,7 +290,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	if signalled {
 		select {
 		case <-shutdownDone:
-		case sig := <-sigs:
+		case sig := <-signals:
 			logger.Warn("second signal received; exiting immediately", "signal", sig.String())
 			return 130
 		}
