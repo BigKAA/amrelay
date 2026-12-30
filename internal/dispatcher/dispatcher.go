@@ -523,13 +523,18 @@ func (w *targetWorker) waitBackoff(runCtx context.Context, attempt int) {
 
 // recordSuccess books a delivered batch and closes the failure streak.
 func (w *targetWorker) recordSuccess(n int) {
-	w.sent.Add(int64(n))
-	w.metrics.addSent(w.name, n)
+	// The bookkeeping is published before the counters: a reader that
+	// observes sent>0 must also observe the lastSend/lastError of that
+	// delivery. The status snapshot pairs lock-free atomic counters with
+	// mutex-guarded fields, so every mutex section that precedes a counter
+	// bump is also later in the mutex order than the reader's section.
 	now := w.now()
 	w.mu.Lock()
 	w.lastSend = now
 	w.lastError = ""
 	w.mu.Unlock()
+	w.sent.Add(int64(n))
+	w.metrics.addSent(w.name, n)
 	if w.failStreak > 0 {
 		w.logger.Info("keep is back up", "target", w.name, "failures", w.failStreak)
 	}
@@ -544,11 +549,13 @@ func (w *targetWorker) recordSuccess(n int) {
 // a streak logs at Warn, repeats at Debug, like the poller does for targets.
 // A permanent rejection is not a retry and is booked by rejectBatch instead.
 func (w *targetWorker) recordFailedAttempt(n, attempt int, err error) {
-	w.metrics.addFailed(w.name, ReasonError, n)
-	w.retries.Add(1)
+	// Publish lastError before the counters: a reader that observes
+	// retries>0 must also observe the error text of that attempt.
 	w.mu.Lock()
 	w.lastError = err.Error()
 	w.mu.Unlock()
+	w.metrics.addFailed(w.name, ReasonError, n)
+	w.retries.Add(1)
 	w.failStreak++
 	if w.failStreak == 1 {
 		w.logger.Warn("keep send failed; retrying", "target", w.name, "attempt", attempt, "error", err.Error())
@@ -562,11 +569,13 @@ func (w *targetWorker) recordFailedAttempt(n, attempt int, err error) {
 // a payload that cannot be rendered. The batch is lost for good and counted
 // under the rejected reason; the queue continues with the next batch.
 func (w *targetWorker) rejectBatch(batch []state.Event, reason string) {
-	w.metrics.addFailed(w.name, ReasonRejected, len(batch))
-	w.failed.Add(int64(len(batch)))
+	// Publish lastError before the counters: a reader that observes
+	// failed>0 must also observe the rejection reason.
 	w.mu.Lock()
 	w.lastError = reason
 	w.mu.Unlock()
+	w.metrics.addFailed(w.name, ReasonRejected, len(batch))
+	w.failed.Add(int64(len(batch)))
 	w.logger.Error("event batch rejected", "target", w.name, "events", len(batch), "reason", reason)
 	if w.failStreak > 0 {
 		// Keep answered, so the connectivity streak is over even though this
