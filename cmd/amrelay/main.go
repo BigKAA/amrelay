@@ -19,13 +19,16 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/BigKAA/amrelay/internal/config"
 	"github.com/BigKAA/amrelay/internal/dispatcher"
+	"github.com/BigKAA/amrelay/internal/keep"
 	"github.com/BigKAA/amrelay/internal/logging"
 	"github.com/BigKAA/amrelay/internal/poller"
+	"github.com/BigKAA/amrelay/internal/reconcile"
 	"github.com/BigKAA/amrelay/internal/server"
 	"github.com/BigKAA/amrelay/internal/state"
 )
@@ -33,6 +36,11 @@ import (
 // version is overridden at build time with
 // -ldflags "-X main.version=<version>".
 var version = "dev"
+
+// keepQueryTimeout bounds one Keep query request of the reconciliation. It
+// mirrors the send budget of the event delivery: the step runs inline in the
+// poll loop, so an unbounded query would stall one target's polling.
+const keepQueryTimeout = 15 * time.Second
 
 func main() {
 	// The signal channel is registered exactly once, inside dispatch: two
@@ -222,6 +230,64 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	}
 	d.Start()
 
+	// The reconciler closes the alerts Keep still shows as active while
+	// Alertmanager no longer reports them (FR-R1). It is built once and its
+	// AfterPoll is handed to the poller: the step runs inline in each target
+	// goroutine right after a successful poll, so there is nothing to stop
+	// or drain at shutdown - it uses the poller context. Targets without
+	// keep.provider_id have the step disabled (FR-R3): the reconciler marks
+	// them in its status, and one warning per such target is logged here at
+	// startup. With keep.reconcile_enabled false the whole step is off and
+	// the poller gets no hook at all.
+	var reconcileHook func(ctx context.Context, target string, tracked func() map[string]struct{}, emit func([]state.Event))
+	if cfg.Keep.ReconcileEnabled != nil && *cfg.Keep.ReconcileEnabled {
+		// The query client shares the connection settings of the event
+		// delivery; every reconciled target talks to the same Keep.
+		client, err := keep.New(keep.Options{
+			URL:                cfg.Keep.URL,
+			APIKey:             cfg.Keep.APIKey,
+			CAFile:             cfg.Keep.CAFile,
+			InsecureSkipVerify: cfg.Keep.InsecureSkipVerify,
+			ServerName:         cfg.Keep.ServerName,
+			Timeout:            keepQueryTimeout,
+			UserAgent:          "amrelay/" + version,
+		})
+		if err != nil {
+			logger.Error("cannot start reconciler", "error", err)
+			ready.Store(false)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
+			defer cancel()
+			_ = d.Shutdown(shutdownCtx)
+			_ = api.Shutdown(shutdownCtx)
+			_ = telemetry.Shutdown(shutdownCtx)
+			return 1
+		}
+		rec, err := reconcile.New(reconcile.Options{
+			Config:   cfg,
+			Client:   client,
+			Registry: telemetry.Registry(),
+			Logger:   logger,
+		})
+		if err != nil {
+			logger.Error("cannot start reconciler", "error", err)
+			ready.Store(false)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
+			defer cancel()
+			_ = d.Shutdown(shutdownCtx)
+			_ = api.Shutdown(shutdownCtx)
+			_ = telemetry.Shutdown(shutdownCtx)
+			return 1
+		}
+		reconcileHook = rec.AfterPoll
+		for _, t := range cfg.Targets {
+			if t.Keep.ProviderID == "" {
+				logger.Warn("reconciliation disabled for target; keep.provider_id is not set", "target", t.Name)
+			}
+		}
+	} else {
+		logger.Info("reconciliation is disabled; keep.reconcile_enabled is false")
+	}
+
 	// The poller produces the alert events: one goroutine per target, with
 	// the metrics on the telemetry registry. Its batches go into the
 	// dispatcher queue; drops are counted and logged by the dispatcher.
@@ -233,6 +299,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		Events: func(target string, batch []state.Event) {
 			logger.Debug("events batch enqueued", "target", target, "events", len(batch), "accepted", d.Enqueue(target, batch))
 		},
+		Reconcile: reconcileHook,
 	})
 	if err != nil {
 		logger.Error("cannot start poller", "error", err)
