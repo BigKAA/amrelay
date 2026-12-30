@@ -883,6 +883,30 @@ func TestNewRejectsInvalidOptions(t *testing.T) {
 			notWant: []string{"bad\nvalue"},
 		},
 		{
+			name:    "bearer token with newline",
+			mutate:  func(o *Options) { o.BearerToken = "tok-secret\n" },
+			want:    "not allowed in an HTTP header value",
+			notWant: []string{"tok-secret"},
+		},
+		{
+			name:    "bearer token with carriage return",
+			mutate:  func(o *Options) { o.BearerToken = "tok-secret\r" },
+			want:    "not allowed in an HTTP header value",
+			notWant: []string{"tok-secret"},
+		},
+		{
+			name:    "bearer token with NUL byte",
+			mutate:  func(o *Options) { o.BearerToken = "tok-secret\x00" },
+			want:    "not allowed in an HTTP header value",
+			notWant: []string{"tok-secret"},
+		},
+		{
+			name:    "bearer token with DEL byte",
+			mutate:  func(o *Options) { o.BearerToken = "tok-secret\x7f" },
+			want:    "not allowed in an HTTP header value",
+			notWant: []string{"tok-secret"},
+		},
+		{
 			name:   "unreadable ca file",
 			mutate: func(o *Options) { o.CAFile = "/nonexistent/ca.pem" },
 			want:   "ca_file",
@@ -925,6 +949,15 @@ func TestNewAcceptsValidOptions(t *testing.T) {
 	t.Run("minimal", func(t *testing.T) {
 		t.Parallel()
 		opts := validOptions()
+		if _, err := New(opts); err != nil {
+			t.Fatalf("New: %v", err)
+		}
+	})
+
+	t.Run("bearer token", func(t *testing.T) {
+		t.Parallel()
+		opts := validOptions()
+		opts.BearerToken = "tok-123"
 		if _, err := New(opts); err != nil {
 			t.Fatalf("New: %v", err)
 		}

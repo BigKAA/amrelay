@@ -131,6 +131,12 @@ func New(opts Options) (*Client, error) {
 	if hasBasic && opts.Password == "" {
 		return nil, errors.New("alertmanager: username requires a password")
 	}
+	if hasBearer && !validHeaderValue(opts.BearerToken) {
+		// The token goes into the Authorization header, so it must be a
+		// valid header value: the transport error for a bad one would quote
+		// the value in full. The token is not echoed here either.
+		return nil, errors.New("alertmanager: bearer_token contains characters that are not allowed in an HTTP header value")
+	}
 	if opts.Timeout <= 0 {
 		return nil, fmt.Errorf("alertmanager: timeout must be positive, got %s", opts.Timeout)
 	}
