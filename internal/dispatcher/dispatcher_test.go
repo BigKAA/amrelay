@@ -679,14 +679,17 @@ func TestTargetsAreIndependent(t *testing.T) {
 		t.Fatal("enqueue to bbb failed")
 	}
 
+	// Wait for aaa to be stuck retrying first: under load its worker may not
+	// have finished the first failed attempt when bbb delivers, and a bare
+	// status read after the bbb wait would race that start.
+	a := waitForStatus(t, d, "aaa", func(s Status) bool { return s.Retries >= 1 })
+	if a.Sent != 0 {
+		t.Errorf("aaa sent = %d, want 0 while its Keep is down", a.Sent)
+	}
 	// bbb delivers while aaa is still retrying.
 	b := waitForStatus(t, d, "bbb", func(s Status) bool { return s.Sent == 2 })
 	if b.Retries != 0 {
 		t.Errorf("bbb retries = %d, want 0", b.Retries)
-	}
-	a := findStatus(t, d.Statuses(), "aaa")
-	if a.Sent != 0 || a.Retries < 1 {
-		t.Errorf("aaa sent = %d, retries = %d, want it stuck retrying", a.Sent, a.Retries)
 	}
 	if len(senderB.recorded()) != 1 {
 		t.Errorf("bbb send calls = %d, want 1", len(senderB.recorded()))

@@ -848,3 +848,56 @@ func BenchmarkApply5000(b *testing.B) {
 		tr.Apply(Poll{Time: baseTime, Alerts: alerts})
 	}
 }
+
+// TestTrackedFingerprints pins the set the reconciliation compares against
+// Keep: present entries AND countdown entries, empty fingerprints skipped,
+// and a fresh copy returned on every call.
+func TestTrackedFingerprints(t *testing.T) {
+	t.Parallel()
+	tr := newTestTracker(t, ModeClassic, 2)
+
+	if got := tr.TrackedFingerprints(); len(got) != 0 {
+		t.Fatalf("fresh TrackedFingerprints = %v, want empty", got)
+	}
+
+	// Poll 1: two fingerprinted alerts and one raw alert with an empty
+	// fingerprint.
+	if got := tr.Apply(Poll{Time: at(1), Alerts: []alertmanager.Alert{mkAlert("fp-1"), mkAlert("fp-2"), mkAlert("")}}); len(got) != 3 {
+		t.Fatalf("first poll emitted %s, want 3 events", formatEvents(got))
+	}
+	want := map[string]struct{}{"fp-1": {}, "fp-2": {}}
+	got := tr.TrackedFingerprints()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("TrackedFingerprints = %v, want %v (the empty fingerprint must be skipped)", got, want)
+	}
+
+	// The result is a copy: mutating it never changes the tracker.
+	got["fp-1"] = struct{}{}
+	delete(got, "fp-2")
+	if again := tr.TrackedFingerprints(); !reflect.DeepEqual(again, want) {
+		t.Fatalf("TrackedFingerprints after a caller mutation = %v, want the untouched %v", again, want)
+	}
+
+	// Poll 2: both fingerprinted alerts go into the missing countdown; the
+	// raw alert (empty fingerprint, resolve_after 2 not reached) stays
+	// tracked too. The reconciliation set must keep the countdown entries:
+	// an alert that merely missed one poll must not be resolved by the
+	// reconciliation before resolve_after had its say.
+	if got := tr.Apply(Poll{Time: at(2)}); got != nil {
+		t.Fatalf("countdown poll emitted %s", formatEvents(got))
+	}
+	if tr.Len() != 3 {
+		t.Fatalf("Len() during countdown = %d, want 3", tr.Len())
+	}
+	if again := tr.TrackedFingerprints(); !reflect.DeepEqual(again, want) {
+		t.Fatalf("TrackedFingerprints during countdown = %v, want %v (countdown entries count)", again, want)
+	}
+
+	// Poll 3: everything resolves and the set empties.
+	if got := tr.Apply(Poll{Time: at(3)}); len(got) != 3 {
+		t.Fatalf("resolving poll emitted %s, want 3 events", formatEvents(got))
+	}
+	if got := tr.TrackedFingerprints(); len(got) != 0 {
+		t.Fatalf("TrackedFingerprints after resolution = %v, want empty", got)
+	}
+}

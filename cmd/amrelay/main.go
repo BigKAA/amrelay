@@ -26,6 +26,7 @@ import (
 	"github.com/BigKAA/amrelay/internal/dispatcher"
 	"github.com/BigKAA/amrelay/internal/logging"
 	"github.com/BigKAA/amrelay/internal/poller"
+	"github.com/BigKAA/amrelay/internal/reconcile"
 	"github.com/BigKAA/amrelay/internal/server"
 	"github.com/BigKAA/amrelay/internal/state"
 )
@@ -199,17 +200,34 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	api.Start()
 	logger.Info("api server started", "addr", api.Addr().String())
 
+	// One Keep client serves the event delivery and the reconciliation
+	// queries: all targets talk to the same Keep, so one connection pool and
+	// one request budget serve both. It is built before the dispatcher and
+	// the poller, so a broken TLS setup or URL fails here, before any worker
+	// starts - the same point where dispatcher.New used to surface it
+	// through the default sender factory.
+	client, err := dispatcher.NewKeepClient(cfg, "amrelay/"+version)
+	if err != nil {
+		logger.Error("cannot start keep client", "error", err)
+		ready.Store(false)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
+		defer cancel()
+		_ = api.Shutdown(shutdownCtx)
+		_ = telemetry.Shutdown(shutdownCtx)
+		return 1
+	}
+
 	// The dispatcher delivers the alert events to Keep: one worker per
 	// target with a bounded queue. It is built and started before the
 	// poller, so the first batch never finds it unprepared. The delivery
 	// route follows the relay mode: classic posts webhook messages, fork
 	// posts Keep-native DTO lists (dispatcher.New derives both from
-	// cfg.Mode).
+	// cfg.Mode). Every target shares the client built above.
 	d, err := dispatcher.New(dispatcher.Options{
 		Config:    cfg,
 		Registry:  telemetry.Registry(),
 		Logger:    logger,
-		UserAgent: "amrelay/" + version,
+		NewSender: dispatcher.SharedSender(client),
 	})
 	if err != nil {
 		logger.Error("cannot start dispatcher", "error", err)
@@ -222,6 +240,44 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	}
 	d.Start()
 
+	// The reconciler closes the alerts Keep still shows as active while
+	// Alertmanager no longer reports them (FR-R1). It is built once and its
+	// AfterPoll is handed to the poller: the step runs inline in each target
+	// goroutine right after a successful poll, so there is nothing to stop
+	// or drain at shutdown - it uses the poller context. It queries Keep
+	// through the same client the dispatcher delivers with. Targets without
+	// keep.provider_id have the step disabled (FR-R3): the reconciler marks
+	// them in its status, and one warning per such target is logged here at
+	// startup. With keep.reconcile_enabled false the whole step is off and
+	// the poller gets no hook at all.
+	var reconcileHook func(ctx context.Context, target string, tracked func() map[string]struct{}, emit func([]state.Event))
+	if cfg.Keep.ReconcileOn() {
+		rec, err := reconcile.New(reconcile.Options{
+			Config:   cfg,
+			Client:   client,
+			Registry: telemetry.Registry(),
+			Logger:   logger,
+		})
+		if err != nil {
+			logger.Error("cannot start reconciler", "error", err)
+			ready.Store(false)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
+			defer cancel()
+			_ = d.Shutdown(shutdownCtx)
+			_ = api.Shutdown(shutdownCtx)
+			_ = telemetry.Shutdown(shutdownCtx)
+			return 1
+		}
+		reconcileHook = rec.AfterPoll
+		for _, t := range cfg.Targets {
+			if t.Keep.ProviderID == "" {
+				logger.Warn("reconciliation disabled for target; keep.provider_id is not set", "target", t.Name)
+			}
+		}
+	} else {
+		logger.Info("reconciliation is disabled; keep.reconcile_enabled is false")
+	}
+
 	// The poller produces the alert events: one goroutine per target, with
 	// the metrics on the telemetry registry. Its batches go into the
 	// dispatcher queue; drops are counted and logged by the dispatcher.
@@ -233,6 +289,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		Events: func(target string, batch []state.Event) {
 			logger.Debug("events batch enqueued", "target", target, "events", len(batch), "accepted", d.Enqueue(target, batch))
 		},
+		Reconcile: reconcileHook,
 	})
 	if err != nil {
 		logger.Error("cannot start poller", "error", err)

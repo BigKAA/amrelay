@@ -21,6 +21,10 @@
 // disappears, re-sends the survivor instead of emitting a resolved event for
 // the shared fingerprint (see the state package).
 //
+// Reconciliation: when Options.Reconcile is set, every successful poll hands
+// the target to the step afterwards, inline in the same goroutine (FR-R1);
+// see the Options comment for the ordering contract.
+//
 // FR-T3 guarantee: when every URL of a target is unreachable, the client
 // reports ErrAllDown and the poller does not touch the tracker and emits no
 // events. The alert state freezes until at least one URL answers again, so a
@@ -70,17 +74,31 @@ type Options struct {
 	// Events is called from the target goroutine after each poll that
 	// produced events; it must return quickly. Optional.
 	Events func(target string, batch []state.Event)
+	// Reconcile runs the Keep reconciliation step of one target (FR-R1).
+	// It is called INLINE in the target goroutine, only on the successful
+	// branch of a poll, only while the run context is alive, after the
+	// events of that poll were handed to Events and after the snapshot was
+	// stored: it sees exactly the tracker state that produced the poll
+	// events, and its own event batches enter the same Events callback
+	// after them, in the same per-target order. Because the step is inline,
+	// a slow Keep query delays the next poll of that target (other targets
+	// are unaffected; they share no locks on the hot path). tracked returns
+	// a fresh copy of the relayed fingerprints the tracker currently holds;
+	// emit hands one event batch to the same callback Events uses. Nil
+	// disables reconciliation.
+	Reconcile func(ctx context.Context, target string, tracked func() map[string]struct{}, emit func([]state.Event))
 	// Now is the clock used for poll times; nil means time.Now. For tests.
 	Now func() time.Time
 }
 
 // Poller runs one polling loop per configured target.
 type Poller struct {
-	logger  *slog.Logger
-	events  func(target string, batch []state.Event)
-	now     func() time.Time
-	metrics *pollMetrics
-	targets []*targetWorker
+	logger    *slog.Logger
+	events    func(target string, batch []state.Event)
+	reconcile func(ctx context.Context, target string, tracked func() map[string]struct{}, emit func([]state.Event))
+	now       func() time.Time
+	metrics   *pollMetrics
+	targets   []*targetWorker
 }
 
 // targetWorker is the per-target state: the client, label merger and tracker
@@ -146,11 +164,12 @@ func New(opts Options) (*Poller, error) {
 	}
 
 	return &Poller{
-		logger:  logger,
-		events:  opts.Events,
-		now:     now,
-		metrics: metrics,
-		targets: targets,
+		logger:    logger,
+		events:    opts.Events,
+		reconcile: opts.Reconcile,
+		now:       now,
+		metrics:   metrics,
+		targets:   targets,
 	}, nil
 }
 
@@ -354,6 +373,19 @@ func (w *targetWorker) poll(ctx context.Context, p *Poller) {
 	}
 
 	w.snapshot.Store(status)
+
+	// The reconciliation step runs inline, on the successful branch only,
+	// while the run context is alive (shutdown must not record
+	// reconciliation work): see the Options comment for the ordering
+	// contract.
+	if err == nil && p.reconcile != nil && ctx.Err() == nil {
+		p.reconcile(ctx, w.name, w.tracker.TrackedFingerprints, func(batch []state.Event) {
+			if len(batch) == 0 || p.events == nil {
+				return
+			}
+			p.events(w.name, batch)
+		})
+	}
 }
 
 // applySuccessfulPoll decorates the alerts with the configured labels (when

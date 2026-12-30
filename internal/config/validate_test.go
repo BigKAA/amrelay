@@ -145,6 +145,14 @@ func TestValidateProblems(t *testing.T) {
 			c.Telemetry.TLS.KeyFile = keyFile
 			c.Telemetry.TLS.ClientCAFile = "/nonexistent/client-ca.pem"
 		}, "/nonexistent/client-ca.pem"},
+		{"shared provider id while reconciliation on", func(c *Config) {
+			c.Targets[0].Keep.ProviderID = "prov-shared"
+			c.Targets = append(c.Targets, Target{
+				Name: "ops",
+				URLs: []string{"https://am-ops.example:9093"},
+				Keep: TargetKeep{ProviderID: "prov-shared"},
+			})
+		}, `targets "billing" and "ops" share keep.provider_id`},
 	}
 
 	for _, tc := range cases {
@@ -503,6 +511,60 @@ func TestValidateDuplicateBasicUsers(t *testing.T) {
 	cfg.API.Auth.Users[2].Username = "carol"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("distinct usernames rejected: %v", err)
+	}
+}
+
+// TestValidateSharedProviderOnlyRejectedWhileEnabled pins the provider
+// uniqueness rule of the reconciliation: two targets on one keep.provider_id
+// are rejected while reconciliation is enabled and accepted when it is off.
+func TestValidateSharedProviderOnlyRejectedWhileEnabled(t *testing.T) {
+	build := func(enabled bool) *Config {
+		cfg := validConfig(t)
+		cfg.Targets[0].Keep.ProviderID = "prov-shared"
+		cfg.Targets = append(cfg.Targets, Target{
+			Name:          "ops",
+			URLs:          []string{"https://am-ops.example:9093"},
+			LabelConflict: "override",
+			Keep:          TargetKeep{ProviderID: "prov-shared"},
+		})
+		cfg.Keep.ReconcileEnabled = &enabled
+		return cfg
+	}
+
+	err := build(true).Validate()
+	if err == nil || !strings.Contains(err.Error(), `targets "billing" and "ops" share keep.provider_id`) {
+		t.Fatalf("Validate with a shared provider and reconciliation on: error = %v, want the shared provider problem", err)
+	}
+	if !strings.Contains(err.Error(), "set keep.reconcile_enabled to false") {
+		t.Errorf("error does not name the remedy: %v", err)
+	}
+
+	if err := build(false).Validate(); err != nil {
+		t.Fatalf("Validate with a shared provider and reconciliation off: %v", err)
+	}
+
+	// Provider ids are compared exactly: distinct ids are fine.
+	cfg := build(true)
+	cfg.Targets[1].Keep.ProviderID = "prov-other"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate with distinct providers: %v", err)
+	}
+
+	// Three targets on one provider: the first name is the anchor, every
+	// other target is named against it.
+	cfg = build(true)
+	cfg.Targets = append(cfg.Targets, Target{
+		Name:          "web",
+		URLs:          []string{"https://am-web.example:9093"},
+		LabelConflict: "override",
+		Keep:          TargetKeep{ProviderID: "prov-shared"},
+	})
+	err = cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate with three targets on one provider succeeded, want problems")
+	}
+	if n := strings.Count(err.Error(), "share keep.provider_id"); n != 2 {
+		t.Errorf("error names %d shared-provider problems, want 2 (billing-ops and billing-web):\n%v", n, err)
 	}
 }
 

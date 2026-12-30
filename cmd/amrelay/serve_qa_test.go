@@ -568,3 +568,81 @@ telemetry:
 		t.Fatal("serve did not stop after context cancellation")
 	}
 }
+
+// TestQAServeReconcileDisabledWithoutProviderID pins the FR-R3 startup
+// behavior of the wiring: a target without keep.provider_id gets one
+// "reconciliation disabled" warning line, the relay keeps delivering events,
+// and no /alerts/query request is ever sent to Keep for that target.
+func TestQAServeReconcileDisabledWithoutProviderID(t *testing.T) {
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
+
+	var eventRequests, queryRequests atomic.Int64
+	keepStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/alerts/query" {
+			queryRequests.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"limit":1000,"offset":0,"count":0,"results":[]}`))
+			return
+		}
+		eventRequests.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(keepStub.Close)
+
+	am := qaAlternatingAlertsStub(t)
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: `+keepStub.URL+`
+  api_key: `+qaServeAPIKey+`
+targets:
+  - name: billing
+    urls: ["`+am.URL+`"]
+    poll_interval: 20ms
+shutdown_timeout: 2s
+log:
+  level: debug
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	buf, restore := captureServeStdout(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sigs := make(chan os.Signal, 1)
+	done := make(chan int, 1)
+	go func() {
+		done <- runServe(ctx, sigs, []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
+	waitHealthy(t, telemetryURL+"/healthz")
+	// The relay is delivering: the poll loop (and with it the wired
+	// reconciliation hook) runs its successful polls.
+	waitMetricSample(t, telemetryURL+"/metrics", `amrelay_events_sent_total{target="billing"}`, func(v float64) bool { return v >= 1 })
+
+	out := qaWaitForCapture(t, buf, "reconciliation disabled for target")
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serve exit code = %d, want 0", code)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("serve did not stop after context cancellation")
+	}
+	restore()
+
+	if n := queryRequests.Load(); n != 0 {
+		t.Errorf("Keep received %d query requests, want 0 for a target without keep.provider_id", n)
+	}
+	if n := eventRequests.Load(); n == 0 {
+		t.Error("Keep received no event requests; the relay itself must keep working")
+	}
+	qaSweepSecrets(t, out, "captured JSON logs")
+	qaSweepSecrets(t, buf.String(), "captured JSON logs")
+}

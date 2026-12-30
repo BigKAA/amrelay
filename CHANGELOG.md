@@ -74,7 +74,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `reason` label of the failed metric is `error` for attempts that are retried,
   `rejected` for batches Keep refused for good and `shutdown` for events lost
   when the stop budget ends
-
 - Delivery to Keep in `fork` mode: the events of one poll cycle are sent as a
   JSON array of Keep-native DTOs to `POST /alerts/event?provider_id=...`. The
   DTO repeats the fork's Prometheus provider formatter (`id` and `name` from
@@ -91,6 +90,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whole request, while the fork's own formatter path bypasses validation;
   the set of reserved attribute names is derived from the fork's `AlertDto`
   model when the fixtures are generated
+- Reconciliation with Keep: at the first successful poll after start, then
+  every `keep.reconcile_interval` (default 10 min) and whenever the replica
+  coordination triggers it, amrelay asks Keep for the active alerts of the
+  target's provider (`POST /alerts/query`, statuses `firing`, `suppressed`
+  and `acknowledged`) and sends one `resolved` event per alert that
+  Alertmanager no longer reports. The step runs in the poll loop of the
+  target right after a successful poll, so it compares exactly the state
+  that produced the events of that poll and its own events keep the order
+  of the target queue
+- Two guards against a false `resolved`: alerts still in the `resolve_after`
+  countdown count as present, and when Alertmanager reports alerts but none
+  of the active Keep alerts matches them, the step is skipped with a warning
+- Reconciliation needs `keep.provider_id`: targets without one are skipped
+  with a warning at startup, and `keep.reconcile_enabled` switches the step
+  off. A failed attempt (Keep unreachable, a 4xx or 5xx answer, a query over
+  its 60 s budget) is retried after one minute
+- Metric `amrelay_reconcile_total{target,result}` with the results `ok`,
+  `skipped` and `error`
+- The Keep client reads the alerts of a provider: `POST /alerts/query` with
+  a CEL filter, pages of 1000 in fingerprint order, a 64 MiB cap per answer
+  and one 60 s budget for the whole paged query
+
+### Changed
+
+- `keep.provider_id` must be unique across targets while reconciliation is
+  enabled: two targets on one provider would make each target's
+  reconciliation resolve the alerts of the other
 
 ### Fixed
 
@@ -101,6 +127,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after a full graceful shutdown instead of 130
 - A poll cancelled by the shutdown was recorded as a target outage (`amrelay_up`
   dropped to 0 and a `target is down` warning was logged)
+- The dispatcher status could show a fresh counter next to the bookkeeping of
+  an earlier delivery (`LastSend`, `LastError`) when a reader was preempted
+  between its two reads
 
 ### Security
 
@@ -115,5 +144,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Alertmanager responses are capped at 32 MiB and redirects are not followed;
   error messages never include response bodies
 - The Keep API key is validated as an HTTP header value at startup and never
-  appears in errors, logs or status data; Keep responses are not read beyond a
-  small drain and redirects are not followed
+  appears in errors, logs or status data; event responses are not read beyond
+  a small drain, query answers are capped at 64 MiB, and redirects are not
+  followed

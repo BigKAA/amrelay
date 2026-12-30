@@ -232,6 +232,25 @@ func waitHealthy(t *testing.T, url string) {
 	t.Fatalf("%s did not become healthy within 30s", url)
 }
 
+// parkConnection opens a TCP connection to addr and retries until the peer
+// accepts: the serve tests dial the API port right after the telemetry
+// health check, but the API server is started after telemetry and under
+// load a single dial can race its listener.
+func parkConnection(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			return conn
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("park connection to %s: %v", addr, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func assertStatus(t *testing.T, url string, want int) {
 	t.Helper()
 	client := &http.Client{Timeout: time.Second}
@@ -314,10 +333,7 @@ telemetry:
 	// Park an in-flight request on the API server so graceful shutdown has
 	// something to wait for: a request with incomplete headers stays active
 	// until ReadHeaderTimeout (5s) aborts it, well past the second signal.
-	parked, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(apiPort))
-	if err != nil {
-		t.Fatalf("park connection: %v", err)
-	}
+	parked := parkConnection(t, "127.0.0.1:"+strconv.Itoa(apiPort))
 	t.Cleanup(func() { _ = parked.Close() })
 	if _, err := parked.Write([]byte("GET / HTTP/1.1\r\nHost: amrelay-test\r\n")); err != nil {
 		t.Fatalf("send partial request: %v", err)
@@ -439,10 +455,7 @@ telemetry:
 
 	// Park an in-flight request so the graceful wait outlasts the second
 	// signal (ReadHeaderTimeout is 5s, the shutdown budget is 2s).
-	parked, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(apiPort))
-	if err != nil {
-		t.Fatalf("park connection: %v", err)
-	}
+	parked := parkConnection(t, "127.0.0.1:"+strconv.Itoa(apiPort))
 	t.Cleanup(func() { _ = parked.Close() })
 	if _, err := parked.Write([]byte("GET / HTTP/1.1\r\nHost: amrelay-test\r\n")); err != nil {
 		t.Fatalf("send partial request: %v", err)
@@ -518,10 +531,7 @@ telemetry:
 	// Park an in-flight request on the API server so api.Shutdown cannot
 	// finish before the fast exit cancels the shutdown context: only then
 	// do the warnings this test pins happen at all.
-	parked, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(apiPort))
-	if err != nil {
-		t.Fatalf("park connection: %v", err)
-	}
+	parked := parkConnection(t, "127.0.0.1:"+strconv.Itoa(apiPort))
 	t.Cleanup(func() { _ = parked.Close() })
 	if _, err := parked.Write([]byte("GET / HTTP/1.1\r\nHost: amrelay-test\r\n")); err != nil {
 		t.Fatalf("send partial request: %v", err)
@@ -591,7 +601,7 @@ keep:
 targets:
   - name: billing
     urls: ["https://am.example:9093"]
-shutdown_timeout: 2s
+shutdown_timeout: 12s
 api:
   listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
 telemetry:
@@ -609,10 +619,30 @@ telemetry:
 				done <- runServe(ctx, sigs, []string{"--config", path}, io.Discard, io.Discard)
 			}()
 
-			// Both stop sources ready at once: this is the exact race.
+			// Park an in-flight request on the API server so the graceful
+			// shutdown cannot finish before the fast exit cancels it: only
+			// then is exit 130 the only possible outcome (ReadHeaderTimeout
+			// is 5s, the budget is 2s). Without the parked request a heavily
+			// descheduled run can complete the whole graceful drain before
+			// the fast-exit select executes and exit 0 legitimately.
+			waitHealthy(t, "http://127.0.0.1:"+strconv.Itoa(telemetryPort)+"/healthz")
+			parked := parkConnection(t, "127.0.0.1:"+strconv.Itoa(apiPort))
+			t.Cleanup(func() { _ = parked.Close() })
+			if _, err := parked.Write([]byte("GET / HTTP/1.1\r\nHost: amrelay-test\r\n")); err != nil {
+				t.Fatalf("send partial request: %v", err)
+			}
+			time.Sleep(150 * time.Millisecond) // let the server start reading it
+
+			// Both stop sources delivered to a serve already sitting in the
+			// stop-request select: the two signals are queued first, then the
+			// context is cancelled. Whichever select branch wins, at least one
+			// signal is consumed as signalled and the second one stays queued
+			// for the fast-exit select; cancelling first would open a window
+			// where the select wakes before the signals are queued and the
+			// run drains to code 0 instead.
+			sigs <- syscall.SIGINT
+			sigs <- syscall.SIGINT
 			cancel()
-			sigs <- syscall.SIGINT
-			sigs <- syscall.SIGINT
 
 			select {
 			case code := <-done:

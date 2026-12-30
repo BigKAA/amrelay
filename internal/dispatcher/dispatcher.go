@@ -26,11 +26,14 @@ import (
 	"github.com/BigKAA/amrelay/internal/state"
 )
 
-// sendTimeout bounds one Keep request. There is no configuration field for
-// it yet: it is a constant of this phase, generous enough for a batch of
-// 5000 alerts over a slow link (the poller poll_interval and the queue_size
-// absorb longer outages).
-const sendTimeout = 15 * time.Second
+// SendTimeout bounds one Keep request of the process-wide client built by
+// NewKeepClient. There is no configuration field for it yet: it is a
+// constant of this phase, generous enough for a batch of 5000 alerts over a
+// slow link (the poller poll_interval and the queue_size absorb longer
+// outages). The reconciliation queries of the same client share the budget
+// (one page per request), which keeps the inline reconcile step bounded the
+// same way.
+const SendTimeout = 15 * time.Second
 
 // Sender delivers one rendered payload to Keep. *keep.Client satisfies it:
 // SendPrometheusEvent for the classic mode, SendGenericEvent for the fork
@@ -60,8 +63,9 @@ type Options struct {
 	// real route. For tests.
 	Build func(events []state.Event) ([]byte, error)
 	// NewSender builds the sender of one target; nil builds ONE Keep client
-	// from the global keep section and shares it with every target. Tests
-	// inject fakes.
+	// from the global keep section (NewKeepClient) and shares it with
+	// every target - the same thing SharedSender does for a client the
+	// caller already built. Tests inject fakes.
 	NewSender func(target config.Target) (Sender, error)
 	// Backoff returns the wait before retry number attempt (1 = first
 	// retry); nil uses the default exponential schedule capped at 60s.
@@ -239,20 +243,40 @@ func defaultNewSender(cfg *config.Config, userAgent string) func(_ config.Target
 		if shared != nil {
 			return shared, nil
 		}
-		client, err := keep.New(keep.Options{
-			URL:                cfg.Keep.URL,
-			APIKey:             cfg.Keep.APIKey,
-			CAFile:             cfg.Keep.CAFile,
-			InsecureSkipVerify: cfg.Keep.InsecureSkipVerify,
-			ServerName:         cfg.Keep.ServerName,
-			Timeout:            sendTimeout,
-			UserAgent:          userAgent,
-		})
+		client, err := NewKeepClient(cfg, userAgent)
 		if err != nil {
 			return nil, err
 		}
 		shared = client
 		return shared, nil
+	}
+}
+
+// NewKeepClient builds the one Keep client of the process from the global
+// keep section: all targets talk to the same Keep, so a single client (one
+// connection pool, one request budget) serves the event delivery and the
+// reconciliation queries alike. runServe calls it once and hands the result
+// to both Options.NewSender (through SharedSender) and the reconciler.
+func NewKeepClient(cfg *config.Config, userAgent string) (*keep.Client, error) {
+	return keep.New(keep.Options{
+		URL:                cfg.Keep.URL,
+		APIKey:             cfg.Keep.APIKey,
+		CAFile:             cfg.Keep.CAFile,
+		InsecureSkipVerify: cfg.Keep.InsecureSkipVerify,
+		ServerName:         cfg.Keep.ServerName,
+		Timeout:            SendTimeout,
+		UserAgent:          userAgent,
+	})
+}
+
+// SharedSender adapts an already built Keep client to the per-target sender
+// factory of Options.NewSender: every target receives the same instance,
+// exactly what defaultNewSender memoizes for the self-built client. The
+// per-target keep settings carry only the provider identity, which stays a
+// per-request parameter.
+func SharedSender(client *keep.Client) func(config.Target) (Sender, error) {
+	return func(config.Target) (Sender, error) {
+		return client, nil
 	}
 }
 
@@ -329,8 +353,10 @@ func (d *Dispatcher) Enqueue(target string, batch []state.Event) bool {
 		return false
 	}
 	if w.depth > 0 && w.depth+len(batch) > w.queueSize {
-		w.dropped.Add(int64(len(batch)))
+		// Metric first, counter second: a reader that observes dropped>0
+		// must find the dropped sample already exposed.
 		w.metrics.addDropped(w.name, len(batch))
+		w.dropped.Add(int64(len(batch)))
 		// The drop streak mirrors the failure streak of the send path: the
 		// first drop of a streak logs at Warn, repeats at Debug, and one Info
 		// line closes the streak when the queue has room again.
@@ -422,20 +448,30 @@ type Status struct {
 	LastError  string    // text of the last failed attempt; empty after success
 }
 
-// status snapshots one worker. The counters are atomics; the queue state and
-// the last-send bookkeeping are copied under the mutex, which the worker
-// never holds during a send.
+// status snapshots one worker. The atomic counters are read BEFORE the mutex
+// section: the writer bumps a counter after publishing its bookkeeping (see
+// recordSuccess), so a reader that observed the counter value of a delivery
+// has seen the completed atomic add, which happens after the writer's
+// unlock; the mutex section the reader takes afterwards is therefore ordered
+// after that unlock and observes the fresh fields. Reading the bookkeeping
+// first would allow the opposite pairing - a fresh counter next to a stale
+// lastSend - because the mutex section would precede the writer's. The
+// worker never holds the mutex during a send.
 func (w *targetWorker) status() Status {
+	sent := w.sent.Load()
+	failed := w.failed.Load()
+	dropped := w.dropped.Load()
+	retries := w.retries.Load()
 	w.mu.Lock()
 	lastSend, lastError, depth := w.lastSend, w.lastError, w.depth
 	w.mu.Unlock()
 	return Status{
 		Target:     w.name,
-		Sent:       w.sent.Load(),
-		Failed:     w.failed.Load(),
-		Dropped:    w.dropped.Load(),
+		Sent:       sent,
+		Failed:     failed,
+		Dropped:    dropped,
 		QueueDepth: int64(depth),
-		Retries:    w.retries.Load(),
+		Retries:    retries,
 		LastSend:   lastSend,
 		LastError:  lastError,
 	}
@@ -495,7 +531,7 @@ func (w *targetWorker) deliver(runCtx context.Context, batch []state.Event) {
 			return
 		}
 		attempt++
-		ctx, cancel := context.WithTimeout(runCtx, sendTimeout)
+		ctx, cancel := context.WithTimeout(runCtx, SendTimeout)
 		sendErr := w.send(ctx, w.provider, body)
 		cancel()
 		if sendErr == nil {
@@ -523,13 +559,21 @@ func (w *targetWorker) waitBackoff(runCtx context.Context, attempt int) {
 
 // recordSuccess books a delivered batch and closes the failure streak.
 func (w *targetWorker) recordSuccess(n int) {
-	w.sent.Add(int64(n))
-	w.metrics.addSent(w.name, n)
+	// The bookkeeping is published before the counters, and the status
+	// reader loads the counters before it takes the mutex (see status): a
+	// reader that observes the counter value of this delivery has seen the
+	// completed atomic add, which this goroutine performs after the unlock
+	// below, so the mutex section the reader takes afterwards is ordered
+	// after that unlock and observes the fresh lastSend/lastError.
 	now := w.now()
 	w.mu.Lock()
 	w.lastSend = now
 	w.lastError = ""
 	w.mu.Unlock()
+	// Metric first, counter second: a reader that observes sent>0 must find
+	// the sent sample already exposed.
+	w.metrics.addSent(w.name, n)
+	w.sent.Add(int64(n))
 	if w.failStreak > 0 {
 		w.logger.Info("keep is back up", "target", w.name, "failures", w.failStreak)
 	}
@@ -544,11 +588,13 @@ func (w *targetWorker) recordSuccess(n int) {
 // a streak logs at Warn, repeats at Debug, like the poller does for targets.
 // A permanent rejection is not a retry and is booked by rejectBatch instead.
 func (w *targetWorker) recordFailedAttempt(n, attempt int, err error) {
-	w.metrics.addFailed(w.name, ReasonError, n)
-	w.retries.Add(1)
+	// Publish lastError before the counters: a reader that observes
+	// retries>0 must also observe the error text of that attempt.
 	w.mu.Lock()
 	w.lastError = err.Error()
 	w.mu.Unlock()
+	w.metrics.addFailed(w.name, ReasonError, n)
+	w.retries.Add(1)
 	w.failStreak++
 	if w.failStreak == 1 {
 		w.logger.Warn("keep send failed; retrying", "target", w.name, "attempt", attempt, "error", err.Error())
@@ -562,11 +608,13 @@ func (w *targetWorker) recordFailedAttempt(n, attempt int, err error) {
 // a payload that cannot be rendered. The batch is lost for good and counted
 // under the rejected reason; the queue continues with the next batch.
 func (w *targetWorker) rejectBatch(batch []state.Event, reason string) {
-	w.metrics.addFailed(w.name, ReasonRejected, len(batch))
-	w.failed.Add(int64(len(batch)))
+	// Publish lastError before the counters: a reader that observes
+	// failed>0 must also observe the rejection reason.
 	w.mu.Lock()
 	w.lastError = reason
 	w.mu.Unlock()
+	w.metrics.addFailed(w.name, ReasonRejected, len(batch))
+	w.failed.Add(int64(len(batch)))
 	w.logger.Error("event batch rejected", "target", w.name, "events", len(batch), "reason", reason)
 	if w.failStreak > 0 {
 		// Keep answered, so the connectivity streak is over even though this
@@ -579,8 +627,10 @@ func (w *targetWorker) rejectBatch(batch []state.Event, reason string) {
 // shutdownDropBatch drops the batch being retried when the shutdown budget
 // ended before it could be delivered.
 func (w *targetWorker) shutdownDropBatch(batch []state.Event) {
-	w.failed.Add(int64(len(batch)))
+	// Metric first, counter second: a reader that observes failed>0 must
+	// find the failed sample already exposed.
 	w.metrics.addFailed(w.name, ReasonShutdown, len(batch))
+	w.failed.Add(int64(len(batch)))
 	w.logger.Warn("event batch lost at shutdown", "target", w.name, "events", len(batch))
 }
 
@@ -600,8 +650,8 @@ func (w *targetWorker) drainAsShutdown() {
 	w.metrics.setQueueDepth(w.name, 0)
 	w.mu.Unlock()
 	if lost > 0 {
-		w.failed.Add(int64(lost))
 		w.metrics.addFailed(w.name, ReasonShutdown, lost)
+		w.failed.Add(int64(lost))
 		w.logger.Warn("events left in the queue at shutdown", "target", w.name, "events", lost)
 	}
 }

@@ -216,8 +216,18 @@ func TestSlowPollDoesNotOverlap(t *testing.T) {
 			}
 		}
 		// Outlast two full ticker periods: a naive goroutine-per-tick design
-		// would overlap polls.
-		time.Sleep(80 * time.Millisecond)
+		// would overlap polls. Honor cancellation so an abandoned request
+		// stops counting as in flight: without it, a client-side timeout
+		// under load leaves the handler sleeping with the counter held, and
+		// the next tick's poll makes maxInflight read 2 - a measurement
+		// artifact, since polls cannot overlap (one goroutine, sequential
+		// polls).
+		timer := time.NewTimer(80 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+		}
 		inflight.Add(-1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`[]`))

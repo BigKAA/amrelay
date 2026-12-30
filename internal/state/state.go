@@ -322,6 +322,30 @@ func (t *Tracker) Lookup(key string) (alertmanager.Alert, string, bool) {
 	return e.alert, e.status, true
 }
 
+// TrackedFingerprints returns the relayed fingerprints of every tracked
+// alert as a fresh set: present alerts AND alerts still in the missing
+// countdown. The reconciliation compares this set against the active alerts
+// Keep reports; an alert that merely missed one poll must not be resolved by
+// the reconciliation before resolve_after had its say, so the countdown
+// entries count. Entries with an empty relayed fingerprint are skipped (the
+// same rule presentByRelayedFingerprint applies): they cannot be matched
+// against Keep fingerprints.
+//
+// The returned map is a fresh copy; mutating it never changes the tracker.
+// Must be called from the goroutine that owns the tracker (see the package
+// comment): the poller hands the method itself to the reconciliation step,
+// which runs on that same goroutine.
+func (t *Tracker) TrackedFingerprints() map[string]struct{} {
+	out := make(map[string]struct{}, len(t.entries))
+	for _, e := range t.entries {
+		if e.alert.Fingerprint == "" {
+			continue
+		}
+		out[e.alert.Fingerprint] = struct{}{}
+	}
+	return out
+}
+
 // Reset drops the whole state without producing events. It is used when
 // this replica stops owning the target (the replica coordination of a later
 // phase hands the target over to another replica): the stale state must

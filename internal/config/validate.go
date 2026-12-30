@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -98,7 +99,44 @@ func (c *Config) problems() []string {
 	p = append(p, c.coordinationProblems()...)
 	p = append(p, c.serverProblems()...)
 	p = append(p, c.targetProblems()...)
+	p = append(p, c.reconcileProblems()...)
 
+	return p
+}
+
+// reconcileProblems validates the provider uniqueness the reconciliation
+// needs (FR-R3): two targets on one keep.provider_id would make each
+// target's reconciliation see the other target's alerts as orphans and
+// resolve them, so a shared provider is rejected while reconciliation is
+// enabled. The ids are compared exactly.
+func (c *Config) reconcileProblems() []string {
+	if !c.Keep.ReconcileOn() {
+		return nil
+	}
+	byProvider := map[string][]string{}
+	for _, t := range c.Targets {
+		if t.Keep.ProviderID == "" {
+			continue
+		}
+		byProvider[t.Keep.ProviderID] = append(byProvider[t.Keep.ProviderID], t.Name)
+	}
+	providers := make([]string, 0, len(byProvider))
+	for provider := range byProvider {
+		providers = append(providers, provider)
+	}
+	sort.Strings(providers)
+
+	var p []string
+	for _, provider := range providers {
+		names := byProvider[provider]
+		if len(names) < 2 {
+			continue
+		}
+		sort.Strings(names)
+		for i := 1; i < len(names); i++ {
+			p = append(p, fmt.Sprintf("targets %q and %q share keep.provider_id; reconciliation would resolve the alerts of the other target - give every target its own provider or set keep.reconcile_enabled to false", names[0], names[i]))
+		}
+	}
 	return p
 }
 
