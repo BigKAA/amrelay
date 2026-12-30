@@ -13,9 +13,10 @@ import (
 var hexDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // TestFingerprintPinnedVectors pins the byte format with vectors computed
-// independently (Python hashlib). The format must never change silently:
-// Keep deduplicates alerts by this value. Changing these literals is a
-// breaking format change, not a test fix.
+// independently with Python hashlib, for example over
+// b'\xff'.join([b'billing', b'alertname=DiskFull', b'team=ops']). The format
+// must never change silently: Keep deduplicates alerts by this value.
+// Changing these literals is a breaking format change, not a test fix.
 func TestFingerprintPinnedVectors(t *testing.T) {
 	t.Parallel()
 
@@ -29,13 +30,13 @@ func TestFingerprintPinnedVectors(t *testing.T) {
 			name:   "billing",
 			target: "billing",
 			labels: map[string]string{"alertname": "DiskFull", "team": "ops"},
-			want:   "c712e84f2725849d3168fd65d1be08f4e49d2485ae2e89f405b52aa1575ed1c6",
+			want:   "858ec5b4648a2bd5541e73dee47b72a306be1e7e28fc65d200e5d6da98da8211",
 		},
 		{
 			name:   "other",
 			target: "other",
 			labels: map[string]string{"alertname": "DiskFull", "team": "ops"},
-			want:   "2ab007cca3a45dde0469e41ff20afc9d330d1da6b81400937ddfe7159f0195d4",
+			want:   "b6e1403c779cf6acfc540ad327d391fac58dc06eb5b6bc0da429f738d9f8c7b2",
 		},
 	}
 	for _, tc := range cases {
@@ -101,8 +102,7 @@ func TestFingerprintEmptyLabels(t *testing.T) {
 
 // TestFingerprintUTF8RoundTrip pins that non-ASCII names and values survive
 // the computation deterministically: the same UTF-8 label set recomputed is
-// byte-identical, and it differs from a value with the separator bytes
-// spelled differently.
+// byte-identical, and it differs from a value with a changed rune.
 func TestFingerprintUTF8RoundTrip(t *testing.T) {
 	t.Parallel()
 
@@ -112,8 +112,8 @@ func TestFingerprintUTF8RoundTrip(t *testing.T) {
 	if first != second {
 		t.Fatalf("UTF-8 labels are not deterministic: %s / %s", first, second)
 	}
-	// A value with the literal U+00FF and one with a different rune must not
-	// collide; the separator bytes stay distinguishable inside values.
+	// U+00FF encodes to the bytes C3 BF: neither byte is the raw 0xFF
+	// separator, so the value stays distinguishable from a pair boundary.
 	altered := map[string]string{"alertname": "DiskFull", "note": "значение y", "команда": "ops"}
 	if Fingerprint("billing", altered) == first {
 		t.Fatal("a changed UTF-8 value produced the same fingerprint")
@@ -121,4 +121,45 @@ func TestFingerprintUTF8RoundTrip(t *testing.T) {
 	if !hexDigest.MatchString(first) {
 		t.Errorf("fingerprint %q is not 64 lowercase hex characters", first)
 	}
+}
+
+// TestFingerprintSeparatorCannotBeForged pins the injection resistance of the
+// single-byte separator: no value the Alertmanager client can produce may
+// forge a pair boundary inside the fingerprint input.
+func TestFingerprintSeparatorCannotBeForged(t *testing.T) {
+	t.Parallel()
+
+	t.Run("U+00FF in a value does not forge a boundary", func(t *testing.T) {
+		t.Parallel()
+		// If the separator could appear inside a value, the single label
+		// a="x<U+00FF>b=y" would hash to the same bytes as the two-label set
+		// {a=x, b=y}. U+00FF encodes to C3 BF, and neither byte is 0xFF.
+		forged := Fingerprint("t", map[string]string{"a": "x\u00ffb=y"})
+		twoLabels := Fingerprint("t", map[string]string{"a": "x", "b": "y"})
+		if forged == twoLabels {
+			t.Fatal("a value carrying U+00FF forged the pair boundary of the two-label set")
+		}
+		if !hexDigest.MatchString(forged) {
+			t.Errorf("fingerprint %q is not 64 lowercase hex characters", forged)
+		}
+		if !hexDigest.MatchString(twoLabels) {
+			t.Errorf("fingerprint %q is not 64 lowercase hex characters", twoLabels)
+		}
+	})
+
+	t.Run("a raw 0xFF byte would forge one", func(t *testing.T) {
+		t.Parallel()
+		// The counterfactual that justifies the UTF-8 argument in the
+		// fpSeparator doc: a Go string may hold the raw byte, and such a
+		// value would hash exactly like the two-label set. This documents
+		// the trust boundary, not a bug: decoded JSON values are valid
+		// UTF-8 and can never carry the raw byte (the decoder coerces it
+		// to U+FFFD). If this equality ever stops holding, the format or
+		// its preconditions changed and the pinned vectors must be revisited.
+		raw := Fingerprint("t", map[string]string{"a": "x\xffb=y"})
+		twoLabels := Fingerprint("t", map[string]string{"a": "x", "b": "y"})
+		if raw != twoLabels {
+			t.Fatalf("a raw 0xFF value no longer forges the boundary: %s vs %s; the fpSeparator doc must be revisited", raw, twoLabels)
+		}
+	})
 }

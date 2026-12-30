@@ -10,21 +10,21 @@ import (
 )
 
 // fpSeparator joins the target name and the name=value pairs inside the
-// fingerprint input. Its bytes are 0xC3 0xBF, the UTF-8 encoding of U+00FF,
-// and they pin the format the test vectors were computed with; writing them
-// as the Go escape "\u00ff" keeps the source ASCII.
+// fingerprint input. It is the single byte 0xFF, written as the Go escape
+// "\xff" so the source stays ASCII.
 //
-// The separator cannot occur in a target name ([a-z0-9_-]) nor in a label
-// name ([a-zA-Z0-9_]): both are ASCII only, so the boundary between the
-// target and the pair list is unambiguous. It can occur inside a label value
-// (as the character U+00FF), so the input is not injection-proof against
-// adversarial values; the result is a deduplication hash, not a parsed
-// encoding, which keeps that harmless.
+// The byte cannot forge a pair boundary, so the joined input is unambiguous:
+// 0xFF is never legal in UTF-8, and label names and values arrive as JSON
+// strings and are therefore valid UTF-8 (the decoder coerces invalid bytes
+// to U+FFFD), so no decoded value can contain the raw byte. Target names
+// ([a-z0-9_-] by config validation) and label names ([a-zA-Z0-9_]) are ASCII
+// only. Two different (target, labels) pairs can therefore never produce the
+// same input bytes.
 //
 // The format must never change silently: Keep deduplicates alerts by this
 // value. The pinned literals in fingerprint_test.go are the compatibility
 // anchor; changing them is a breaking format change.
-const fpSeparator = "\u00ff"
+const fpSeparator = "\xff"
 
 // Fingerprint returns the relayed fingerprint as hex SHA-256 over the target
 // name and the sorted name=value pairs, all joined with fpSeparator. The
