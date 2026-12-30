@@ -23,6 +23,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/BigKAA/amrelay/internal/config"
+	"github.com/BigKAA/amrelay/internal/dispatcher"
 	"github.com/BigKAA/amrelay/internal/logging"
 	"github.com/BigKAA/amrelay/internal/poller"
 	"github.com/BigKAA/amrelay/internal/server"
@@ -143,10 +144,11 @@ func loadValidatedConfig(args []string) (*config.Config, error) {
 // runServe loads and validates the configuration, builds the logger with the
 // configured secret values, then starts the servers: telemetry first with
 // readiness turning true right after it is up, then the API server, then the
-// per-target poller. On an interruption signal readiness turns false at once,
+// event dispatcher, then the per-target poller whose Events callback feeds
+// the dispatcher. On an interruption signal readiness turns false at once,
 // the poller stops first (its requests are cancelled through the poller
-// context), the API server shuts down within shutdown_timeout, and telemetry
-// stops last.
+// context), the dispatcher drains its queues within shutdown_timeout, the
+// API server shuts down within the same budget, and telemetry stops last.
 func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdout, stderr io.Writer) int {
 	cfg, err := loadValidatedConfig(args)
 	if err != nil {
@@ -197,16 +199,38 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	api.Start()
 	logger.Info("api server started", "addr", api.Addr().String())
 
+	// The dispatcher delivers the alert events to Keep: one worker per
+	// target with a bounded queue. It is built and started before the
+	// poller, so the first batch never finds it unprepared. Both modes build
+	// with BuildClassic for now: fork mode replaces the builder in a later
+	// phase.
+	d, err := dispatcher.New(dispatcher.Options{
+		Config:    cfg,
+		Registry:  telemetry.Registry(),
+		Logger:    logger,
+		UserAgent: "amrelay/" + version,
+	})
+	if err != nil {
+		logger.Error("cannot start dispatcher", "error", err)
+		ready.Store(false)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
+		defer cancel()
+		_ = api.Shutdown(shutdownCtx)
+		_ = telemetry.Shutdown(shutdownCtx)
+		return 1
+	}
+	d.Start()
+
 	// The poller produces the alert events: one goroutine per target, with
-	// the metrics on the telemetry registry. The Events callback is a
-	// placeholder that the dispatcher of a later phase replaces.
+	// the metrics on the telemetry registry. Its batches go into the
+	// dispatcher queue; drops are counted and logged by the dispatcher.
 	p, err := poller.New(poller.Options{
 		Config:    cfg,
 		Registry:  telemetry.Registry(),
 		Logger:    logger,
 		UserAgent: "amrelay/" + version,
 		Events: func(target string, batch []state.Event) {
-			logger.Debug("events batch", "target", target, "events", len(batch))
+			logger.Debug("events batch enqueued", "target", target, "events", len(batch), "accepted", d.Enqueue(target, batch))
 		},
 	})
 	if err != nil {
@@ -214,6 +238,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		ready.Store(false)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
 		defer cancel()
+		_ = d.Shutdown(shutdownCtx)
 		_ = api.Shutdown(shutdownCtx)
 		_ = telemetry.Shutdown(shutdownCtx)
 		return 1
@@ -272,6 +297,14 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 			if errors.Is(shutdownCtx.Err(), context.DeadlineExceeded) {
 				logger.Warn("poller did not stop within the shutdown budget")
 			}
+		}
+		// The dispatcher drains next: it is the consumer of the events the
+		// poller just stopped producing. It keeps delivering within the
+		// remaining budget; when the budget ends, the leftovers are counted
+		// as failed with reason shutdown and logged per target by the
+		// dispatcher itself.
+		if err := d.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("dispatcher did not drain within the shutdown budget")
 		}
 		if err := api.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
 			// context.Canceled is not a failure: the second-signal fast exit
