@@ -177,13 +177,12 @@ func (c *Client) SendPrometheusEvent(ctx context.Context, provider Provider, bod
 }
 
 // SendGenericEvent posts one Keep-native DTO payload to
-// POST {base}/alerts/event[?provider_id=..][&provider_name=..] (FR-F1).
-// The generic endpoint takes no provider_name parameter: whatever is sent
-// there is ignored by the fork, and provider_name is meaningful on the
-// classic endpoint only. Fork mode requires provider_id, enforced by the
-// configuration validation; here the query parameters are simply sent when
-// set. The answer, error and retry contracts are the same as for
-// SendPrometheusEvent.
+// POST {base}/alerts/event[?provider_id=..] (FR-F1). The generic endpoint
+// has no provider_name parameter: provider_name is sent when configured but
+// ignored by the fork, and it is meaningful on the classic endpoint only.
+// Fork mode requires provider_id, enforced by the configuration validation;
+// here the query parameters are simply sent when set. The answer, error and
+// retry contracts are the same as for SendPrometheusEvent.
 func (c *Client) SendGenericEvent(ctx context.Context, provider Provider, body []byte) error {
 	return c.postEvent(ctx, provider, body, genericEventsPath)
 }
