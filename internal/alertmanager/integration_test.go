@@ -34,6 +34,12 @@ func TestIntegrationAlertsFilterAndSilence(t *testing.T) {
 
 	ctx := context.Background()
 	httpClient := &http.Client{Timeout: 10 * time.Second}
+
+	// The Makefile target and a CI service container can start the test
+	// before Alertmanager listens; wait until it reports ready so the
+	// first POST does not hit a closed port.
+	waitReady(t, httpClient, base)
+
 	now := time.Now().UTC()
 	endsAt := now.Add(2 * time.Minute) // alerts vanish on their own if cleanup fails
 
@@ -232,6 +238,33 @@ func deleteSilence(t *testing.T, client *http.Client, base, id string) {
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("DELETE /api/v2/silence/%s: status %d", id, resp.StatusCode)
 	}
+}
+
+// waitReady polls GET /-/ready until Alertmanager reports 200 or the bounded
+// timeout passes; the timeout failure names the base URL and the last error.
+func waitReady(t *testing.T, client *http.Client, base string) {
+	t.Helper()
+	const (
+		timeout = 15 * time.Second
+		pause   = 250 * time.Millisecond
+	)
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(base + "/-/ready")
+		if err != nil {
+			lastErr = err
+		} else {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
+			lastErr = fmt.Errorf("status %d", resp.StatusCode)
+		}
+		time.Sleep(pause)
+	}
+	t.Fatalf("Alertmanager at %s is not ready after %s: %v", base, timeout, lastErr)
 }
 
 // waitFor polls until cond holds or the timeout passes.
