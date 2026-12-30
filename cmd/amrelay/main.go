@@ -22,6 +22,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/BigKAA/amrelay/internal/auth"
 	"github.com/BigKAA/amrelay/internal/config"
 	"github.com/BigKAA/amrelay/internal/dispatcher"
 	"github.com/BigKAA/amrelay/internal/logging"
@@ -164,6 +165,32 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	logger := logging.New(cfg.Log.Level, cfg.Log.Format, cfg.SecretValues())
 	slog.SetDefault(logger)
 
+	// The authenticator guards every route of the main API server; the
+	// telemetry server stays unauthenticated by design. Construction cannot
+	// fail for a validated configuration - the error path exists for
+	// hand-built or hand-edited configurations and follows the usual
+	// cannot-start exit.
+	authenticator, err := auth.New(cfg.API.Auth)
+	if err != nil {
+		logger.Error("cannot start api server", "error", err)
+		return 1
+	}
+
+	// Fork-mode incompatibility warnings, once each at startup: the facade
+	// callers are keep's Prometheus provider, which authenticates with basic
+	// auth only and presents no client certificate. A bearer-only facade or
+	// an mTLS API rejects that provider before the relay can do its job, and
+	// the operator must see it at start, not as a mysterious 401 later.
+	if cfg.Mode == "fork" {
+		if cfg.API.Auth.Type == "bearer" {
+			logger.Warn("the fork's Prometheus provider can only authenticate with basic auth; the facade will reject it with 401")
+		}
+		if cfg.API.TLS.ClientCAFile != "" {
+			logger.Warn("the fork's Prometheus provider presents no client certificate; client_ca_file will reject it during the TLS handshake",
+				"client_ca_file", cfg.API.TLS.ClientCAFile)
+		}
+	}
+
 	ready := &atomic.Bool{}
 
 	// Telemetry first: it is the dependency-free server (FR-O3).
@@ -187,6 +214,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		CertFile:     cfg.API.TLS.CertFile,
 		KeyFile:      cfg.API.TLS.KeyFile,
 		ClientCAFile: cfg.API.TLS.ClientCAFile,
+		Authenticate: authenticator.Wrap,
 		Logger:       logger,
 	})
 	if err != nil {
