@@ -424,20 +424,30 @@ type Status struct {
 	LastError  string    // text of the last failed attempt; empty after success
 }
 
-// status snapshots one worker. The counters are atomics; the queue state and
-// the last-send bookkeeping are copied under the mutex, which the worker
-// never holds during a send.
+// status snapshots one worker. The atomic counters are read BEFORE the mutex
+// section: the writer bumps a counter after publishing its bookkeeping (see
+// recordSuccess), so a reader that observed the counter value of a delivery
+// has seen the completed atomic add, which happens after the writer's
+// unlock; the mutex section the reader takes afterwards is therefore ordered
+// after that unlock and observes the fresh fields. Reading the bookkeeping
+// first would allow the opposite pairing - a fresh counter next to a stale
+// lastSend - because the mutex section would precede the writer's. The
+// worker never holds the mutex during a send.
 func (w *targetWorker) status() Status {
+	sent := w.sent.Load()
+	failed := w.failed.Load()
+	dropped := w.dropped.Load()
+	retries := w.retries.Load()
 	w.mu.Lock()
 	lastSend, lastError, depth := w.lastSend, w.lastError, w.depth
 	w.mu.Unlock()
 	return Status{
 		Target:     w.name,
-		Sent:       w.sent.Load(),
-		Failed:     w.failed.Load(),
-		Dropped:    w.dropped.Load(),
+		Sent:       sent,
+		Failed:     failed,
+		Dropped:    dropped,
 		QueueDepth: int64(depth),
-		Retries:    w.retries.Load(),
+		Retries:    retries,
 		LastSend:   lastSend,
 		LastError:  lastError,
 	}
@@ -525,11 +535,12 @@ func (w *targetWorker) waitBackoff(runCtx context.Context, attempt int) {
 
 // recordSuccess books a delivered batch and closes the failure streak.
 func (w *targetWorker) recordSuccess(n int) {
-	// The bookkeeping is published before the counters: a reader that
-	// observes sent>0 must also observe the lastSend/lastError of that
-	// delivery. The status snapshot pairs lock-free atomic counters with
-	// mutex-guarded fields, so every mutex section that precedes a counter
-	// bump is also later in the mutex order than the reader's section.
+	// The bookkeeping is published before the counters, and the status
+	// reader loads the counters before it takes the mutex (see status): a
+	// reader that observes the counter value of this delivery has seen the
+	// completed atomic add, which this goroutine performs after the unlock
+	// below, so the mutex section the reader takes afterwards is ordered
+	// after that unlock and observes the fresh lastSend/lastError.
 	now := w.now()
 	w.mu.Lock()
 	w.lastSend = now
