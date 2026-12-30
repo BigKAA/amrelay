@@ -265,7 +265,12 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		select {
 		case <-pollDone:
 		case <-shutdownCtx.Done():
-			logger.Warn("poller did not stop within the shutdown budget")
+			// Only a real budget exhaustion is worth a warning: the
+			// second-signal fast exit cancels this context on the way out
+			// while the poller is still finishing its normal stop.
+			if errors.Is(shutdownCtx.Err(), context.DeadlineExceeded) {
+				logger.Warn("poller did not stop within the shutdown budget")
+			}
 		}
 		if err := api.Shutdown(shutdownCtx); err != nil {
 			logger.Warn("api server shutdown", "error", err)
