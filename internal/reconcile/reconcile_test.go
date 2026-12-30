@@ -638,6 +638,36 @@ func TestTriggerRunsTheNextPoll(t *testing.T) {
 	}
 }
 
+// TestTriggerBeforeFirstPollRunsOnce pins the pre-first-poll trigger: a
+// Trigger that arrives before the first successful poll is consumed by the
+// first attempt (which runs anyway), so the next poll does not fire a second
+// back-to-back run.
+func TestTriggerBeforeFirstPollRunsOnce(t *testing.T) {
+	t.Parallel()
+	fake := newFakeKeep(t, func(int, fakeQuery) (int, string) { return http.StatusOK, fakePage(0, 0, nil) })
+	clock := newTestClock()
+	r := newReconciler(t, mkCfg(10*time.Minute, true, mkTarget("billing", "prov-1")),
+		newKeepClientFor(t, fake.srv.URL), prometheus.NewPedanticRegistry(), nil, clock.Now)
+
+	emit := &emitRecorder{}
+	tracked := newTrackedSpy()
+
+	// The trigger lands before the first poll (the ownership hook of the
+	// coordination phase: a replica that just acquired a target).
+	r.Trigger("billing")
+	r.AfterPoll(context.Background(), "billing", tracked.tracked, emit.emit)
+	if n := fake.count(); n != 1 {
+		t.Fatalf("requests at the first poll = %d, want 1", n)
+	}
+
+	// The very next poll must stay idle: the first attempt consumed the
+	// trigger and the interval is far from over.
+	r.AfterPoll(context.Background(), "billing", tracked.tracked, emit.emit)
+	if n := fake.count(); n != 1 {
+		t.Fatalf("requests after the consumed pre-first-poll trigger = %d, want still 1", n)
+	}
+}
+
 // TestDisabledTargetsMakeNoRequests pins FR-R3: a target without
 // keep.provider_id and the global switch both disable the step completely.
 func TestDisabledTargetsMakeNoRequests(t *testing.T) {

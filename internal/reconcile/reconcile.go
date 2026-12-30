@@ -270,7 +270,11 @@ func (r *Reconciler) due(st *targetState) bool {
 	defer st.mu.Unlock()
 	switch {
 	case st.lastAttempt.IsZero():
-		// Never ran: the first successful poll after start reconciles at once.
+		// Never ran: the first successful poll after start reconciles at
+		// once. A Trigger that arrived before it is consumed here too -
+		// the first attempt already honors it, and keeping the flag would
+		// fire a second back-to-back run on the next poll.
+		st.triggered = false
 		return true
 	case st.triggered:
 		st.triggered = false
