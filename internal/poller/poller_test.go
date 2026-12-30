@@ -1041,12 +1041,22 @@ func TestRunStopsPromptlyWithHangingURL(t *testing.T) {
 		t.Fatalf("Run took %s to return, want promptly", elapsed)
 	}
 
-	// No poller goroutine may survive Run.
+	// No poller goroutine may survive Run. A worker that just returned is
+	// still finishing its exit for a few microseconds while Run has already
+	// unblocked, so retry until the stacks are clean or the deadline passes.
 	hang.Close()
-	buf := make([]byte, 1<<20)
-	buf = buf[:runtime.Stack(buf, true)]
-	if strings.Contains(string(buf), "poller.(*targetWorker)") || strings.Contains(string(buf), "poller.(*Poller).Run") {
-		t.Fatalf("poller goroutines survived Run:\n%s", buf)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		buf := make([]byte, 1<<20)
+		buf = buf[:runtime.Stack(buf, true)]
+		if !strings.Contains(string(buf), "poller.(*targetWorker)") &&
+			!strings.Contains(string(buf), "poller.(*Poller).Run") {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("poller goroutines survived Run:\n%s", buf)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
