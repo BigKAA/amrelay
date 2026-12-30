@@ -1,0 +1,31 @@
+# Silences an alert in its Alertmanager through amrelay.
+#
+# Run this workflow manually from an alert in Keep (fork mode only, FR-S6):
+# the webhook action posts the relayed fingerprint of the alert to
+# amrelay's POST /api/v1/silences, and amrelay builds the exact-equality
+# matchers from the alert's ORIGINAL Alertmanager labels. The provider must
+# be created in Keep first; see README.md in this directory.
+workflow:
+  id: silence-alert-in-alertmanager
+  description: Silences the selected alert in its Alertmanager through amrelay for two hours.
+  triggers:
+    - type: manual
+  actions:
+    - name: silence-in-alertmanager
+      provider:
+        type: webhook
+        config: "{{ providers.amrelay-silences }}"
+      with:
+        body:
+          # The amrelay target that polls the Alertmanager holding this
+          # alert (the target name in amrelay's configuration).
+          target: billing
+          # The relayed fingerprint Keep shows on the alert. To silence by
+          # the pristine Alertmanager identity instead, use
+          # "{{ alert.sourceFingerprint }}".
+          fingerprint: "{{ alert.fingerprint }}"
+          # Either a duration like 2h, or an absolute "endsAt" RFC 3339
+          # timestamp. Exactly one of the two.
+          duration: "2h"
+          comment: "Silenced from Keep"
+          createdBy: "{{ alert.createdBy }}"
