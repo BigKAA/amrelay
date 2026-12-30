@@ -24,7 +24,9 @@ import (
 
 	"github.com/BigKAA/amrelay/internal/config"
 	"github.com/BigKAA/amrelay/internal/logging"
+	"github.com/BigKAA/amrelay/internal/poller"
 	"github.com/BigKAA/amrelay/internal/server"
+	"github.com/BigKAA/amrelay/internal/state"
 )
 
 // version is overridden at build time with
@@ -137,9 +139,11 @@ func loadValidatedConfig(args []string) (*config.Config, error) {
 
 // runServe loads and validates the configuration, builds the logger with the
 // configured secret values, then starts the servers: telemetry first with
-// readiness turning true right after it is up, then the API server. On an
-// interruption signal readiness turns false at once, the API server shuts
-// down within shutdown_timeout, and telemetry stops last.
+// readiness turning true right after it is up, then the API server, then the
+// per-target poller. On an interruption signal readiness turns false at once,
+// the poller stops first (its requests are cancelled through the poller
+// context), the API server shuts down within shutdown_timeout, and telemetry
+// stops last.
 func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdout, stderr io.Writer) int {
 	cfg, err := loadValidatedConfig(args)
 	if err != nil {
@@ -189,6 +193,37 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	}
 	api.Start()
 	logger.Info("api server started", "addr", api.Addr().String())
+
+	// The poller produces the alert events: one goroutine per target, with
+	// the metrics on the telemetry registry. The Events callback is a
+	// placeholder that the dispatcher of a later phase replaces.
+	p, err := poller.New(poller.Options{
+		Config:    cfg,
+		Registry:  telemetry.Registry(),
+		Logger:    logger,
+		UserAgent: "amrelay/" + version,
+		Events: func(target string, batch []state.Event) {
+			logger.Debug("events batch", "target", target, "events", len(batch))
+		},
+	})
+	if err != nil {
+		logger.Error("cannot start poller", "error", err)
+		ready.Store(false)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
+		defer cancel()
+		_ = api.Shutdown(shutdownCtx)
+		_ = telemetry.Shutdown(shutdownCtx)
+		return 1
+	}
+
+	pollCtx, cancelPoll := context.WithCancel(ctx)
+	defer cancelPoll()
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		p.Run(pollCtx)
+	}()
+
 	logger.Info("amrelay running", "mode", cfg.Mode, "targets", len(cfg.Targets))
 
 	// Wait for the first stop request: context cancellation (orchestrators,
@@ -223,6 +258,15 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
+		// The poller stops first: it is the producer of alert events. Its
+		// requests are bound to pollCtx, so a hanging Alertmanager cannot
+		// delay the stop; the wait is bounded by the shutdown budget anyway.
+		cancelPoll()
+		select {
+		case <-pollDone:
+		case <-shutdownCtx.Done():
+			logger.Warn("poller did not stop within the shutdown budget")
+		}
 		if err := api.Shutdown(shutdownCtx); err != nil {
 			logger.Warn("api server shutdown", "error", err)
 		}

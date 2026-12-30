@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -450,5 +451,227 @@ telemetry:
 				t.Fatal("serve did not exit")
 			}
 		})
+	}
+}
+
+// oneAlertJSON is the response of the emulated Alertmanager: one active alert.
+const oneAlertJSON = `[{"labels":{"alertname":"TestAlert","instance":"web-1"},"annotations":{"summary":"s"},"startsAt":"2026-01-01T12:00:00Z","status":{"state":"active","silencedBy":[],"inhibitedBy":[]},"fingerprint":"fp-serve-1"}]`
+
+// newAlertmanagerStub serves a fixed body on every request.
+func newAlertmanagerStub(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// findMetricSample returns the value of the sample line that starts with the
+// given metric name and labels in the Prometheus text format; found is false
+// when no such line exists.
+func findMetricSample(body, nameAndLabels string) (value float64, found bool) {
+	prefix := nameAndLabels + " "
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return 0, false
+		}
+		return v, true
+	}
+	return 0, false
+}
+
+// fetchMetricsBody fetches the /metrics output, retrying until the server
+// answers.
+func fetchMetricsBody(t *testing.T, url string) string {
+	t.Helper()
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(url)
+		if err == nil {
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr == nil && resp.StatusCode == http.StatusOK {
+				return string(body)
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("%s did not answer within 10s", url)
+	return ""
+}
+
+// waitMetricSample fetches /metrics until the sample with the given name and
+// labels exists and pred accepts its value.
+func waitMetricSample(t *testing.T, url, nameAndLabels string, pred func(float64) bool) float64 {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var body string
+	for time.Now().Before(deadline) {
+		body = fetchMetricsBody(t, url)
+		if v, ok := findMetricSample(body, nameAndLabels); ok && pred(v) {
+			return v
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("metric %q did not reach the expected value within 10s; last body:\n%s", nameAndLabels, body)
+	return 0
+}
+
+// The poller runs inside serve: its first poll is immediate and the FR-O1
+// per-target metrics appear on the telemetry /metrics endpoint.
+func TestServeRunsPollerAndExposesMetrics(t *testing.T) {
+	telemetryPort := reservePort(t)
+	apiPort := reservePort(t)
+	am := newAlertmanagerStub(t, oneAlertJSON)
+
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: keep-secret-value
+targets:
+  - name: billing
+    urls: ["`+am.URL+`"]
+    poll_interval: 20ms
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() {
+		done <- dispatch(ctx, []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
+	waitHealthy(t, telemetryURL+"/healthz")
+
+	if v := waitMetricSample(t, telemetryURL+"/metrics", `amrelay_up{target="billing"}`, func(v float64) bool { return v == 1 }); v != 1 {
+		t.Fatalf("amrelay_up = %v, want 1 after the first poll", v)
+	}
+	if v := waitMetricSample(t, telemetryURL+"/metrics", `amrelay_poll_total{result="success",target="billing"}`, func(v float64) bool { return v >= 1 }); v < 1 {
+		t.Fatalf("amrelay_poll_total{result=success} = %v, want at least 1", v)
+	}
+	if v := waitMetricSample(t, telemetryURL+"/metrics", `amrelay_poll_duration_seconds_count{target="billing"}`, func(v float64) bool { return v >= 1 }); v < 1 {
+		t.Fatalf("amrelay_poll_duration_seconds_count = %v, want at least 1", v)
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serve exit code = %d, want 0", code)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("serve did not stop after context cancellation")
+	}
+}
+
+// A hanging Alertmanager must not delay the stop: the poller requests are
+// bound to the poller context, so cancellation aborts the in-flight poll and
+// serve exits well under the 10s request timeout.
+func TestServeStopsPromptlyWhenTargetHangs(t *testing.T) {
+	telemetryPort := reservePort(t)
+	apiPort := reservePort(t)
+	arrived := make(chan struct{}, 1)
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(8 * time.Second):
+		}
+	}))
+	t.Cleanup(hang.Close)
+
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: keep-secret-value
+targets:
+  - name: billing
+    urls: ["`+hang.URL+`"]
+    poll_interval: 20ms
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() {
+		done <- dispatch(ctx, []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
+	waitHealthy(t, telemetryURL+"/healthz")
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the poller never reached the hanging Alertmanager")
+	}
+
+	cancel()
+	start := time.Now()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serve exit code = %d, want 0", code)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("serve took %s to stop; the hanging poll must be cancelled through the poller context", elapsed)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("serve did not stop after context cancellation")
+	}
+}
+
+// A target the poller cannot build (basic auth without a password passes
+// configuration validation but the Alertmanager client rejects it) fails
+// serve with exit code 1 after shutting the servers down.
+func TestServePollerFailureExitsWithOne(t *testing.T) {
+	telemetryPort := reservePort(t)
+	apiPort := reservePort(t)
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: keep-secret-value
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+    username: ops
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	done := make(chan int, 1)
+	go func() {
+		done <- dispatch(context.Background(), []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("serve exit code = %d, want 1 when the poller cannot be built", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not exit after the poller failure")
 	}
 }
