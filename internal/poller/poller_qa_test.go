@@ -262,21 +262,24 @@ func TestSlowPollDoesNotOverlap(t *testing.T) {
 		t.Fatalf("max concurrent in-flight polls = %d, want 1 (polls of one target never overlap)", got)
 	}
 
-	// Metrics consistency: one record per poll, whatever the outcome. The
-	// final poll cancelled by stop() may land as the error outcome, so compare
-	// the sum over the whole poll_total family, not the success series alone.
+	// Metrics consistency: one record per completed poll, whatever the
+	// outcome, so compare the sum over the whole poll_total family, not the
+	// success series alone. The poll in flight when stop() cancels the
+	// context is shutdown, not an outage, and is not recorded
+	// (TestCancelDuringInFlightPollRecordsNothing); polls never overlap, so
+	// at most the one in-flight poll is missing from the sums.
 	var polls, durationCount float64
 	consistent := false
 	for i := 0; i < 100 && !consistent; i++ {
 		polls = sumPollTotal(t, reg)
 		durationCount = sampleValue(t, reg, MetricPollDurationSeconds, map[string]string{"target": "slowpoll"})
-		if polls == float64(requests.Load()) && durationCount == float64(requests.Load()) {
+		if durationCount == polls && polls+1 >= float64(requests.Load()) && polls <= float64(requests.Load()) {
 			consistent = true
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !consistent {
-		t.Fatalf("metrics not consistent: requests=%d poll_total_sum=%v duration_count=%v (want equality)",
+		t.Fatalf("metrics not consistent: requests=%d poll_total_sum=%v duration_count=%v (want duration_count == poll_total_sum and at most one unrecorded in-flight poll)",
 			requests.Load(), polls, durationCount)
 	}
 

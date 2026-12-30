@@ -298,6 +298,23 @@ func seriesCount(t *testing.T, reg *prometheus.Registry, name string) int {
 	return n
 }
 
+// hasSeries reports whether a sample with the exact metric name and label
+// set exists in the registry.
+func hasSeries(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) bool {
+	t.Helper()
+	for _, mf := range gatherFamilies(t, reg) {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if sameLabels(m.GetLabel(), labels) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func gatherFamilies(t *testing.T, reg *prometheus.Registry) []*dto.MetricFamily {
 	t.Helper()
 	families, err := reg.Gather()
@@ -1153,5 +1170,88 @@ func TestCtxCancelledBeforeRunDoesNotPoll(t *testing.T) {
 	}
 	if s := findStatus(t, p, "t1"); !s.LastPoll.IsZero() {
 		t.Fatalf("LastPoll = %s, want zero without any poll", s.LastPoll)
+	}
+}
+
+// TestCancelDuringInFlightPollRecordsNothing pins the shutdown semantics of
+// a poll: when the run context is cancelled while a poll is in flight, that
+// poll is shutdown work, not an outage. Nothing may be recorded - no error
+// poll metric, no amrelay_up change, no down snapshot, no "target is down"
+// warning - and the snapshot keeps the values of the last completed poll.
+func TestCancelDuringInFlightPollRecordsNothing(t *testing.T) {
+	var requests atomic.Int64
+	blocked := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			// The first poll completes normally, so the snapshot and the
+			// metrics hold the values of a completed poll.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		// Every later poll blocks until the poller goes away.
+		select {
+		case blocked <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	reg := prometheus.NewPedanticRegistry()
+	logs := &captureHandler{}
+	target := testTarget("billing", 20*time.Millisecond, srv.URL)
+	target.Timeout = config.Duration{Duration: 5 * time.Second}
+	p, err := New(Options{
+		Config:   testConfig(state.ModeClassic, 2, target),
+		Registry: reg,
+		Logger:   slog.New(logs),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		p.Run(ctx)
+		close(done)
+	}()
+
+	// The first poll completes and records a success.
+	waitStatus(t, p, "billing", func(s Status) bool { return s.Up })
+
+	// The next poll is in flight and blocked on the server.
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second poll never reached the server")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return within 3s of cancellation while a poll was in flight")
+	}
+
+	if hasSeries(t, reg, MetricPollTotal, map[string]string{"target": "billing", "result": ResultError}) {
+		t.Fatalf("amrelay_poll_total{result=%s} exists: the poll cancelled by shutdown must not be recorded as an error", ResultError)
+	}
+	if v := sampleValue(t, reg, MetricPollTotal, map[string]string{"target": "billing", "result": ResultSuccess}); v != 1 {
+		t.Fatalf("amrelay_poll_total{result=%s} = %v, want 1 (only the completed first poll)", ResultSuccess, v)
+	}
+	if v := sampleValue(t, reg, MetricUp, map[string]string{"target": "billing"}); v != 1 {
+		t.Fatalf("amrelay_up = %v, want 1: the value of the last completed poll", v)
+	}
+	s := findStatus(t, p, "billing")
+	if !s.Up || s.LastError != "" || s.ConsecutiveFailures != 0 {
+		t.Fatalf("status = %+v, want the values of the last completed poll (up, no error, no failures)", s)
+	}
+	if logs.has(slog.LevelWarn, "target is down") {
+		t.Fatal("the poll cancelled by shutdown was logged as an outage")
 	}
 }

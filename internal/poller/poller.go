@@ -258,6 +258,13 @@ func (w *targetWorker) run(ctx context.Context, p *Poller) {
 func (w *targetWorker) poll(ctx context.Context, p *Poller) {
 	start := p.now()
 	result, err := w.client.Alerts(ctx)
+	if ctx.Err() != nil {
+		// The run context was cancelled while this poll was in flight: this
+		// is shutdown, not an outage. Record nothing - no metrics, no
+		// tracker call, no snapshot - so the published values stay those of
+		// the last completed poll.
+		return
+	}
 	duration := p.now().Sub(start)
 
 	answered := 0
