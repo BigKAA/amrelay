@@ -229,8 +229,8 @@ func TestSlowPollDoesNotOverlap(t *testing.T) {
 	p, err := New(Options{
 		Config:   testConfig(state.ModeClassic, 2, target),
 		Registry: reg,
-		// Keep the default logger quiet: the cancelled final poll logs a
-		// down transition through slog.Default otherwise.
+		// Keep the default logger quiet: the test is about metric
+		// bookkeeping, not about log output.
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
