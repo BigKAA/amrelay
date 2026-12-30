@@ -201,9 +201,10 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 
 	// The dispatcher delivers the alert events to Keep: one worker per
 	// target with a bounded queue. It is built and started before the
-	// poller, so the first batch never finds it unprepared. Both modes build
-	// with BuildClassic for now: fork mode replaces the builder in a later
-	// phase.
+	// poller, so the first batch never finds it unprepared. The delivery
+	// route follows the relay mode: classic posts webhook messages, fork
+	// posts Keep-native DTO lists (dispatcher.New derives both from
+	// cfg.Mode).
 	d, err := dispatcher.New(dispatcher.Options{
 		Config:    cfg,
 		Registry:  telemetry.Registry(),

@@ -75,6 +75,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rejected` for batches Keep refused for good and `shutdown` for events lost
   when the stop budget ends
 
+- Delivery to Keep in `fork` mode: the events of one poll cycle are sent as a
+  JSON array of Keep-native DTOs to `POST /alerts/event?provider_id=...`. The
+  DTO repeats the fork's Prometheus provider formatter (`id` and `name` from
+  `alertname`, `description` from the annotations, severity by the `severity`
+  label, `environment`, `service`, `labels` with lowercase names,
+  `annotations`, `payload`, labels as top-level attributes); the conformance
+  is pinned by fixtures generated from the fork's formatter with
+  `tools/gen-fixtures.sh`. `sourceLabels` and `sourceFingerprint` carry the
+  Alertmanager originals, an alert under a silence is sent with the status
+  `suppressed` and `payload.silencedBy`
+- Two deliberate divergences from the formatter in `fork` mode: labels named
+  `url` and `description_format` are not emitted as top-level attributes,
+  because the generic endpoint validates these fields and would reject the
+  whole request, while the fork's own formatter path bypasses validation;
+  the set of reserved attribute names is derived from the fork's `AlertDto`
+  model when the fixtures are generated
+
 ### Fixed
 
 - `make -C <directory> ...` mounted the caller's working directory instead of the

@@ -105,7 +105,9 @@ func (m *Merger) Configured() bool { return len(m.names) > 0 }
 // and SourceFingerprint the original fingerprint; both are set whenever
 // labels are configured for the target, even when nothing changed, so the
 // later DTO builder always finds them. A nil original Labels map is treated
-// as empty and SourceLabels then stays nil. When the final label set differs
+// as empty and SourceLabels becomes an explicit empty map (never nil), so
+// the DTO builders cannot fall back to the final labels and leak the
+// configured values. When the final label set differs
 // from the original, Fingerprint becomes Fingerprint(target, finalLabels);
 // otherwise the Alertmanager fingerprint is passed unchanged.
 //
@@ -180,6 +182,12 @@ func (m *Merger) decorate(target string, a alertmanager.Alert) (alertmanager.Ale
 
 	out.Labels = final
 	out.SourceLabels = original
+	if out.SourceLabels == nil {
+		// A nil original must surface as an explicit empty map: the fork DTO
+		// builder falls back to the final labels on nil and would leak the
+		// configured values into sourceLabels (FR-F3).
+		out.SourceLabels = map[string]string{}
+	}
 	out.SourceFingerprint = a.Fingerprint
 	if !maps.Equal(final, original) {
 		out.Fingerprint = Fingerprint(target, final)

@@ -1,6 +1,6 @@
 // Package dispatcher delivers the alert event batches of the poller to the
-// centralized Keep; see classic.go for the payload and the package comment
-// for the delivery model.
+// centralized Keep; see classic.go and fork.go for the payloads and the
+// package comment for the delivery model.
 //
 // Concurrency: one worker goroutine owns one target queue. The per-target
 // mutex guards the queue and the last-send bookkeeping and is never held
@@ -32,15 +32,19 @@ import (
 // absorb longer outages).
 const sendTimeout = 15 * time.Second
 
-// Sender delivers one rendered payload to Keep. *keep.Client satisfies it.
+// Sender delivers one rendered payload to Keep. *keep.Client satisfies it:
+// SendPrometheusEvent for the classic mode, SendGenericEvent for the fork
+// mode. The dispatcher binds exactly one of the two per mode.
 type Sender interface {
 	SendPrometheusEvent(ctx context.Context, provider keep.Provider, body []byte) error
+	SendGenericEvent(ctx context.Context, provider keep.Provider, body []byte) error
 }
 
 // Options configures the dispatcher.
 type Options struct {
-	// Config is the validated configuration; QueueSize, Targets (names and
-	// per-target keep provider identity) and the keep section are used.
+	// Config is the validated configuration; QueueSize, Mode, Targets
+	// (names and per-target keep provider identity) and the keep section
+	// are used. The mode selects the delivery route (see New).
 	Config *config.Config
 	// Registry receives the dispatcher metrics; nil disables metrics.
 	Registry prometheus.Registerer
@@ -49,8 +53,11 @@ type Options struct {
 	// UserAgent is forwarded to the Keep client built by the default
 	// NewSender; optional.
 	UserAgent string
-	// Build renders the payload of one batch; nil uses BuildClassic. Fork
-	// mode gets its own builder in a later phase.
+	// Build overrides the payload builder of the mode: BuildClassic in
+	// classic mode, BuildFork in fork mode. It overrides the builder ONLY;
+	// the delivery route (builder endpoint and sender method) stays bound
+	// to the mode, so tests that inject a builder still exercise the mode's
+	// real route. For tests.
 	Build func(events []state.Event) ([]byte, error)
 	// NewSender builds the sender of one target; nil builds ONE Keep client
 	// from the global keep section and shares it with every target. Tests
@@ -85,6 +92,7 @@ type targetWorker struct {
 	provider  keep.Provider
 	sender    Sender
 	build     func(events []state.Event) ([]byte, error)
+	send      func(ctx context.Context, provider keep.Provider, body []byte) error
 	backoff   func(attempt int) time.Duration
 	now       func() time.Time
 	logger    *slog.Logger
@@ -117,10 +125,15 @@ type targetWorker struct {
 
 // New validates the options, builds the target senders and registers the
 // metrics. Without Options.NewSender every target shares one Keep client
-// built from the global keep section. It returns an error naming the target
-// when a sender cannot be built, when a target name is empty or duplicated,
-// or when the metrics cannot be registered (for example two dispatchers
-// built on one registry). Zero targets is valid: Start then launches nothing.
+// built from the global keep section. The relay mode selects the delivery
+// route: classic builds BuildClassic payloads and sends them through
+// SendPrometheusEvent, fork builds BuildFork payloads and sends them through
+// SendGenericEvent. Options.Build overrides the builder only, never the
+// route (see Options). New returns an error naming the target when a sender
+// cannot be built, when the mode is unknown, when a target name is empty or
+// duplicated, or when the metrics cannot be registered (for example two
+// dispatchers built on one registry). Zero targets is valid: Start then
+// launches nothing.
 func New(opts Options) (*Dispatcher, error) {
 	if opts.Config == nil {
 		return nil, errors.New("dispatcher: config is required")
@@ -133,9 +146,26 @@ func New(opts Options) (*Dispatcher, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	build := opts.Build
-	if build == nil {
+	var build func(events []state.Event) ([]byte, error)
+	var send func(sender Sender) func(ctx context.Context, provider keep.Provider, body []byte) error
+	switch cfg.Mode {
+	case state.ModeClassic:
 		build = BuildClassic
+		send = func(s Sender) func(context.Context, keep.Provider, []byte) error {
+			return s.SendPrometheusEvent
+		}
+	case state.ModeFork:
+		build = BuildFork
+		send = func(s Sender) func(context.Context, keep.Provider, []byte) error {
+			return s.SendGenericEvent
+		}
+	default:
+		return nil, fmt.Errorf("dispatcher: unknown relay mode %q, want %q or %q", cfg.Mode, state.ModeClassic, state.ModeFork)
+	}
+	if opts.Build != nil {
+		// The test override replaces the builder only; the route stays
+		// bound to the mode.
+		build = opts.Build
 	}
 	newSender := opts.NewSender
 	if newSender == nil {
@@ -168,6 +198,7 @@ func New(opts Options) (*Dispatcher, error) {
 			provider:  keep.Provider{ID: t.Keep.ProviderID, Name: t.Keep.ProviderName},
 			sender:    sender,
 			build:     build,
+			send:      send(sender),
 			backoff:   backoff,
 			now:       now,
 			logger:    logger,
@@ -450,9 +481,10 @@ func (w *targetWorker) pop() ([]state.Event, bool) {
 func (w *targetWorker) deliver(runCtx context.Context, batch []state.Event) {
 	body, err := w.build(batch)
 	if err != nil {
-		// BuildClassic only errors on an empty batch, which Enqueue rejects;
-		// any build failure is treated as a permanent rejection so the queue
-		// never stalls on a payload the worker cannot render.
+		// The mode's builder (BuildClassic or BuildFork) only errors on an
+		// empty batch, which Enqueue rejects; any build failure is treated
+		// as a permanent rejection so the queue never stalls on a payload
+		// the worker cannot render.
 		w.rejectBatch(batch, fmt.Sprintf("build payload: %v", err))
 		return
 	}
@@ -464,7 +496,7 @@ func (w *targetWorker) deliver(runCtx context.Context, batch []state.Event) {
 		}
 		attempt++
 		ctx, cancel := context.WithTimeout(runCtx, sendTimeout)
-		sendErr := w.sender.SendPrometheusEvent(ctx, w.provider, body)
+		sendErr := w.send(ctx, w.provider, body)
 		cancel()
 		if sendErr == nil {
 			w.recordSuccess(len(batch))
