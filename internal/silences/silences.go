@@ -1,0 +1,153 @@
+// Package silences serves the silence management API of fork mode on the
+// main API server (FR-S1..FR-S5, FR-S7): the target list, the current
+// alerts of a target, and the create/list/delete of Alertmanager silences
+// through the target's own client. The endpoints answer in the Prometheus
+// API style envelope ({"status":"success","data":...} or
+// {"status":"error","errorType":...,"error":...}), because the callers are
+// operators and automation that already know that shape.
+//
+// Every handler reads what the poller publishes (Statuses, Alerts) or uses
+// the target's client it hands out (Client); none of them touches the
+// tracker. A failed poll never changes what the read endpoints answer: they
+// show the last known state, the same rule the telemetry follows.
+//
+// The routes are registered only in fork mode: in classic mode the
+// endpoints do not exist and the mux answers 404 (FR-S8).
+//
+// Concurrency: the poller publications are lock-free reads; the Alertmanager
+// client is safe for concurrent use. The handlers never mutate anything the
+// poller owns.
+package silences
+
+import (
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/BigKAA/amrelay/internal/poller"
+)
+
+// Envelope error types and their HTTP status codes.
+const (
+	errTypeBadData          = "bad_data"
+	errTypeNotFound         = "not_found"
+	errTypeUpstream         = "upstream"
+	errTypeMethodNotAllowed = "method_not_allowed"
+	errTypePayloadTooLarge  = "payload_too_large"
+)
+
+// Target states as the targets endpoint renders them.
+const (
+	targetStateActive  = "active"
+	targetStateDown    = "down"
+	targetStateUnknown = "unknown"
+)
+
+// Options configures the silence API handler.
+type Options struct {
+	// Poller is the source of the target states, the alert snapshots and
+	// the per-target Alertmanager clients. Required.
+	Poller *poller.Poller
+	// Logger receives the audit records; nil uses slog.Default().
+	Logger *slog.Logger
+	// Now is the clock used for silence startsAt and duration endsAt; nil
+	// means time.Now. For tests.
+	Now func() time.Time
+}
+
+// Handler serves the silence management API. Register the routes before the
+// API server starts.
+type Handler struct {
+	poller *poller.Poller
+	logger *slog.Logger
+	now    func() time.Time
+}
+
+// Registrar is the route registration surface the handler needs. The Handle
+// method is shared verbatim by *server.API and *http.ServeMux, so tests can
+// mount the routes on a plain mux while the wiring uses the API server.
+type Registrar interface {
+	Handle(pattern string, handler http.Handler)
+}
+
+// New builds the handler.
+func New(opts Options) (*Handler, error) {
+	if opts.Poller == nil {
+		return nil, errors.New("silences: poller is required")
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Handler{
+		poller: opts.Poller,
+		logger: logger,
+		now:    now,
+	}, nil
+}
+
+// Register mounts the silence API routes on the registrar. The method
+// checks happen inside the handlers, so a wrong method answers the JSON
+// envelope with a 405 and an Allow header instead of the mux's plain text.
+func (h *Handler) Register(r Registrar) {
+	r.Handle("/api/v1/targets", http.HandlerFunc(h.handleTargets))
+	r.Handle("/api/v1/targets/{target}/alerts", http.HandlerFunc(h.handleTargetAlerts))
+}
+
+// successEnvelope is the answer of every successful call.
+type successEnvelope struct {
+	Status string `json:"status"`
+	Data   any    `json:"data"`
+}
+
+// errorEnvelope is the answer of every failed call.
+type errorEnvelope struct {
+	Status    string `json:"status"`
+	ErrorType string `json:"errorType"`
+	Error     string `json:"error"`
+}
+
+// writeSuccess answers 200 with the success envelope.
+func writeSuccess(w http.ResponseWriter, data any) {
+	writeJSON(w, http.StatusOK, successEnvelope{Status: "success", Data: data})
+}
+
+// writeError answers with the error envelope and the given status.
+func writeError(w http.ResponseWriter, code int, errorType, text string) {
+	writeJSON(w, code, errorEnvelope{Status: "error", ErrorType: errorType, Error: text})
+}
+
+// writeJSON renders one envelope answer.
+func writeJSON(w http.ResponseWriter, code int, payload any) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		// The envelopes carry only values the handlers built; this cannot
+		// happen in practice, but the answer must stay well-formed.
+		body = []byte(`{"status":"error","errorType":"internal","error":"cannot render the answer"}`)
+		code = http.StatusInternalServerError
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
+}
+
+// methodNotAllowed answers 405 with the methods the route accepts.
+func methodNotAllowed(w http.ResponseWriter, allow string) {
+	w.Header().Set("Allow", allow)
+	writeError(w, http.StatusMethodNotAllowed, errTypeMethodNotAllowed, "method not allowed")
+}
+
+// timePtr converts a time for JSON rendering: zero times are omitted, the
+// Alertmanager zero sentinel never leaks into an answer.
+func timePtr(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
