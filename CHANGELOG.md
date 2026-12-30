@@ -59,6 +59,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `amrelay_up{target}` on `/metrics`
 - `make test-integration` and the CI job `Integration (alertmanager)` that run
   the client against a real `prom/alertmanager` container
+- Delivery to Keep in `classic` mode: the events of one poll cycle are sent as
+  one Alertmanager webhook message to `POST /alerts/event/prometheus` with the
+  `X-API-KEY` header and the `provider_id` or `provider_name` of the target
+- Per-target delivery queue bounded by `queue_size` events (default 10000). A
+  batch is never split: it is accepted when it fits, or when the queue is
+  empty; otherwise it is dropped whole. Network errors, 5xx, 408 and 429 are
+  retried with exponential backoff (1 s doubling up to 60 s); any other 4xx
+  answer drops the batch and the queue continues. On shutdown the queue is
+  drained within `shutdown_timeout`
+- Metrics `amrelay_events_sent_total{target}`,
+  `amrelay_events_failed_total{target,reason}`,
+  `amrelay_events_dropped_total{target}` and `amrelay_queue_depth{target}`. The
+  `reason` label of the failed metric is `error` for attempts that are retried,
+  `rejected` for batches Keep refused for good and `shutdown` for events lost
+  when the stop budget ends
 
 ### Fixed
 
@@ -82,3 +97,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status endpoints publish without authentication
 - Alertmanager responses are capped at 32 MiB and redirects are not followed;
   error messages never include response bodies
+- The Keep API key is validated as an HTTP header value at startup and never
+  appears in errors, logs or status data; Keep responses are not read beyond a
+  small drain and redirects are not followed
