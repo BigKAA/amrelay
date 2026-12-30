@@ -202,10 +202,10 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 
 	// One Keep client serves the event delivery and the reconciliation
 	// queries: all targets talk to the same Keep, so one connection pool and
-	// one request budget serve both. It is built before the dispatcher, so
-	// a broken TLS setup or URL fails here, before anything is started -
-	// the same point where dispatcher.New used to surface it through the
-	// default sender factory.
+	// one request budget serve both. It is built before the dispatcher and
+	// the poller, so a broken TLS setup or URL fails here, before any worker
+	// starts - the same point where dispatcher.New used to surface it
+	// through the default sender factory.
 	client, err := dispatcher.NewKeepClient(cfg, "amrelay/"+version)
 	if err != nil {
 		logger.Error("cannot start keep client", "error", err)

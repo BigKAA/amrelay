@@ -27,9 +27,10 @@
 //
 //   - The FR-R2 guard is all-or-nothing: a custom Keep deduplication rule
 //     that renames only PART of the fingerprints leaves enough overlap for
-//     the guard to pass, and the renamed alerts are then resolved while
-//     Keep still shows them active. Partial renaming cannot be told apart
-//     from a legitimate provider state where most alerts aged out.
+//     the guard to pass, and the alerts Keep stored under the renamed
+//     fingerprints are then resolved although the alerts behind them still
+//     fire in Alertmanager. Partial renaming cannot be told apart from a
+//     legitimate provider state where most alerts aged out.
 //   - While Keep answers queries but refuses event posts, the same orphans
 //     are re-emitted on every attempt: Keep deduplicates them by
 //     fingerprint, and the dispatcher owns the delivery retries and counts
