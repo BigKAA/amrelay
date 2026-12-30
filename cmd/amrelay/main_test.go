@@ -337,17 +337,31 @@ telemetry:
 // every 2s while waiting: that is the same signal the fast exit expects,
 // and under normal scheduling it is never needed. Any code other than 130
 // fails at once.
+//
+// Right before every re-sent SIGINT the done channel is checked without
+// blocking: once the serve goroutine has finished, dispatch no longer
+// registers a signal handler, and a further SIGINT would take the default
+// action - killing the whole test binary. The deadline is evaluated right
+// after the 2s tick, so the effective wait can overshoot the documented
+// 10s by up to 2s before the test fails: the ceiling only has to catch a
+// serve that never exits.
 func waitForFastExit130(t *testing.T, done chan int) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		select {
 		case code := <-done:
-			if code != 130 {
-				t.Fatalf("exit code = %d, want 130 after the second SIGINT", code)
-			}
+			requireExit130(t, code)
 			return
 		case <-time.After(2 * time.Second):
+			// A finished serve must not receive another SIGINT, so check
+			// once more without blocking before re-sending.
+			select {
+			case code := <-done:
+				requireExit130(t, code)
+				return
+			default:
+			}
 			if time.Now().After(deadline) {
 				t.Fatal("serve did not exit after the second SIGINT")
 			}
@@ -355,6 +369,14 @@ func waitForFastExit130(t *testing.T, done chan int) {
 				t.Fatalf("re-send SIGINT: %v", err)
 			}
 		}
+	}
+}
+
+// requireExit130 fails the test on any exit code but the fast-exit 130.
+func requireExit130(t *testing.T, code int) {
+	t.Helper()
+	if code != 130 {
+		t.Fatalf("exit code = %d, want 130 after the second SIGINT", code)
 	}
 }
 
