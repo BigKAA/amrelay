@@ -26,11 +26,14 @@ import (
 	"github.com/BigKAA/amrelay/internal/state"
 )
 
-// sendTimeout bounds one Keep request. There is no configuration field for
-// it yet: it is a constant of this phase, generous enough for a batch of
-// 5000 alerts over a slow link (the poller poll_interval and the queue_size
-// absorb longer outages).
-const sendTimeout = 15 * time.Second
+// SendTimeout bounds one Keep request of the process-wide client built by
+// NewKeepClient. There is no configuration field for it yet: it is a
+// constant of this phase, generous enough for a batch of 5000 alerts over a
+// slow link (the poller poll_interval and the queue_size absorb longer
+// outages). The reconciliation queries of the same client share the budget
+// (one page per request), which keeps the inline reconcile step bounded the
+// same way.
+const SendTimeout = 15 * time.Second
 
 // Sender delivers one rendered payload to Keep. *keep.Client satisfies it:
 // SendPrometheusEvent for the classic mode, SendGenericEvent for the fork
@@ -60,8 +63,9 @@ type Options struct {
 	// real route. For tests.
 	Build func(events []state.Event) ([]byte, error)
 	// NewSender builds the sender of one target; nil builds ONE Keep client
-	// from the global keep section and shares it with every target. Tests
-	// inject fakes.
+	// from the global keep section (NewKeepClient) and shares it with
+	// every target - the same thing SharedSender does for a client the
+	// caller already built. Tests inject fakes.
 	NewSender func(target config.Target) (Sender, error)
 	// Backoff returns the wait before retry number attempt (1 = first
 	// retry); nil uses the default exponential schedule capped at 60s.
@@ -239,20 +243,40 @@ func defaultNewSender(cfg *config.Config, userAgent string) func(_ config.Target
 		if shared != nil {
 			return shared, nil
 		}
-		client, err := keep.New(keep.Options{
-			URL:                cfg.Keep.URL,
-			APIKey:             cfg.Keep.APIKey,
-			CAFile:             cfg.Keep.CAFile,
-			InsecureSkipVerify: cfg.Keep.InsecureSkipVerify,
-			ServerName:         cfg.Keep.ServerName,
-			Timeout:            sendTimeout,
-			UserAgent:          userAgent,
-		})
+		client, err := NewKeepClient(cfg, userAgent)
 		if err != nil {
 			return nil, err
 		}
 		shared = client
 		return shared, nil
+	}
+}
+
+// NewKeepClient builds the one Keep client of the process from the global
+// keep section: all targets talk to the same Keep, so a single client (one
+// connection pool, one request budget) serves the event delivery and the
+// reconciliation queries alike. runServe calls it once and hands the result
+// to both Options.NewSender (through SharedSender) and the reconciler.
+func NewKeepClient(cfg *config.Config, userAgent string) (*keep.Client, error) {
+	return keep.New(keep.Options{
+		URL:                cfg.Keep.URL,
+		APIKey:             cfg.Keep.APIKey,
+		CAFile:             cfg.Keep.CAFile,
+		InsecureSkipVerify: cfg.Keep.InsecureSkipVerify,
+		ServerName:         cfg.Keep.ServerName,
+		Timeout:            SendTimeout,
+		UserAgent:          userAgent,
+	})
+}
+
+// SharedSender adapts an already built Keep client to the per-target sender
+// factory of Options.NewSender: every target receives the same instance,
+// exactly what defaultNewSender memoizes for the self-built client. The
+// per-target keep settings carry only the provider identity, which stays a
+// per-request parameter.
+func SharedSender(client *keep.Client) func(config.Target) (Sender, error) {
+	return func(config.Target) (Sender, error) {
+		return client, nil
 	}
 }
 
@@ -507,7 +531,7 @@ func (w *targetWorker) deliver(runCtx context.Context, batch []state.Event) {
 			return
 		}
 		attempt++
-		ctx, cancel := context.WithTimeout(runCtx, sendTimeout)
+		ctx, cancel := context.WithTimeout(runCtx, SendTimeout)
 		sendErr := w.send(ctx, w.provider, body)
 		cancel()
 		if sendErr == nil {

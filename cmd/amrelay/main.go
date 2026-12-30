@@ -19,13 +19,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
-	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/BigKAA/amrelay/internal/config"
 	"github.com/BigKAA/amrelay/internal/dispatcher"
-	"github.com/BigKAA/amrelay/internal/keep"
 	"github.com/BigKAA/amrelay/internal/logging"
 	"github.com/BigKAA/amrelay/internal/poller"
 	"github.com/BigKAA/amrelay/internal/reconcile"
@@ -36,11 +34,6 @@ import (
 // version is overridden at build time with
 // -ldflags "-X main.version=<version>".
 var version = "dev"
-
-// keepQueryTimeout bounds one Keep query request of the reconciliation. It
-// mirrors the send budget of the event delivery: the step runs inline in the
-// poll loop, so an unbounded query would stall one target's polling.
-const keepQueryTimeout = 15 * time.Second
 
 func main() {
 	// The signal channel is registered exactly once, inside dispatch: two
@@ -207,17 +200,34 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	api.Start()
 	logger.Info("api server started", "addr", api.Addr().String())
 
+	// One Keep client serves the event delivery and the reconciliation
+	// queries: all targets talk to the same Keep, so one connection pool and
+	// one request budget serve both. It is built before the dispatcher, so
+	// a broken TLS setup or URL fails here, before anything is started -
+	// the same point where dispatcher.New used to surface it through the
+	// default sender factory.
+	client, err := dispatcher.NewKeepClient(cfg, "amrelay/"+version)
+	if err != nil {
+		logger.Error("cannot start keep client", "error", err)
+		ready.Store(false)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
+		defer cancel()
+		_ = api.Shutdown(shutdownCtx)
+		_ = telemetry.Shutdown(shutdownCtx)
+		return 1
+	}
+
 	// The dispatcher delivers the alert events to Keep: one worker per
 	// target with a bounded queue. It is built and started before the
 	// poller, so the first batch never finds it unprepared. The delivery
 	// route follows the relay mode: classic posts webhook messages, fork
 	// posts Keep-native DTO lists (dispatcher.New derives both from
-	// cfg.Mode).
+	// cfg.Mode). Every target shares the client built above.
 	d, err := dispatcher.New(dispatcher.Options{
 		Config:    cfg,
 		Registry:  telemetry.Registry(),
 		Logger:    logger,
-		UserAgent: "amrelay/" + version,
+		NewSender: dispatcher.SharedSender(client),
 	})
 	if err != nil {
 		logger.Error("cannot start dispatcher", "error", err)
@@ -234,34 +244,14 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	// Alertmanager no longer reports them (FR-R1). It is built once and its
 	// AfterPoll is handed to the poller: the step runs inline in each target
 	// goroutine right after a successful poll, so there is nothing to stop
-	// or drain at shutdown - it uses the poller context. Targets without
+	// or drain at shutdown - it uses the poller context. It queries Keep
+	// through the same client the dispatcher delivers with. Targets without
 	// keep.provider_id have the step disabled (FR-R3): the reconciler marks
 	// them in its status, and one warning per such target is logged here at
 	// startup. With keep.reconcile_enabled false the whole step is off and
 	// the poller gets no hook at all.
 	var reconcileHook func(ctx context.Context, target string, tracked func() map[string]struct{}, emit func([]state.Event))
 	if cfg.Keep.ReconcileOn() {
-		// The query client shares the connection settings of the event
-		// delivery; every reconciled target talks to the same Keep.
-		client, err := keep.New(keep.Options{
-			URL:                cfg.Keep.URL,
-			APIKey:             cfg.Keep.APIKey,
-			CAFile:             cfg.Keep.CAFile,
-			InsecureSkipVerify: cfg.Keep.InsecureSkipVerify,
-			ServerName:         cfg.Keep.ServerName,
-			Timeout:            keepQueryTimeout,
-			UserAgent:          "amrelay/" + version,
-		})
-		if err != nil {
-			logger.Error("cannot start reconciler", "error", err)
-			ready.Store(false)
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
-			defer cancel()
-			_ = d.Shutdown(shutdownCtx)
-			_ = api.Shutdown(shutdownCtx)
-			_ = telemetry.Shutdown(shutdownCtx)
-			return 1
-		}
 		rec, err := reconcile.New(reconcile.Options{
 			Config:   cfg,
 			Client:   client,
