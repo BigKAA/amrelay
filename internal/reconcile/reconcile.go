@@ -301,8 +301,10 @@ func (r *Reconciler) run(ctx context.Context, st *targetState, tracked func() ma
 	if err != nil {
 		// The error comes from the keep client, whose error discipline keeps
 		// bodies and the API key out of the text.
-		r.record(st, attemptAt, ResultError, err.Error(), 0, 0, 0)
+		// Metric first, published state second: a reader that sees Result in
+		// Statuses() must find the amrelay_reconcile_total sample exposed.
 		r.metrics.add(st.name, ResultError)
+		r.record(st, attemptAt, ResultError, err.Error(), 0, 0, 0)
 		logger.Warn("reconciliation failed", "error", err.Error())
 		return
 	}
@@ -338,8 +340,9 @@ func (r *Reconciler) run(ctx context.Context, st *targetState, tracked func() ma
 	// shows up; resolving everything would be wrong, so the step backs off.
 	if len(trackedSet) > 0 && len(keepSet) > 0 && matched == 0 {
 		reason := fmt.Sprintf("none of %d active keep alerts matched the %d tracked fingerprints; a custom keep deduplication rule may be in place", len(keepSet), len(trackedSet))
-		r.record(st, attemptAt, ResultSkipped, reason, len(keepSet), matched, 0)
+		// Metric first, published state second (see the error branch above).
 		r.metrics.add(st.name, ResultSkipped)
+		r.record(st, attemptAt, ResultSkipped, reason, len(keepSet), matched, 0)
 		logger.Warn("reconciliation skipped; no keep alert matches the tracked fingerprints",
 			"keep_alerts", len(keepSet), "tracked", len(trackedSet))
 		return
@@ -363,8 +366,9 @@ func (r *Reconciler) run(ctx context.Context, st *targetState, tracked func() ma
 		resolved += len(batch)
 	}
 
-	r.record(st, attemptAt, ResultOK, "", len(keepSet), matched, resolved)
+	// Metric first, published state second (see the error branch above).
 	r.metrics.add(st.name, ResultOK)
+	r.record(st, attemptAt, ResultOK, "", len(keepSet), matched, resolved)
 	if resolved > 0 {
 		logger.Info("reconciliation resolved alerts missing from alertmanager",
 			"keep_alerts", len(keepSet), "matched", matched, "resolved", resolved)
