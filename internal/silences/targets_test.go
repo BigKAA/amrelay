@@ -4,8 +4,6 @@
 package silences
 
 import (
-	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,27 +21,13 @@ func getJSON(t *testing.T, h *Handler, method, path string, body string) (int, h
 	t.Helper()
 	mux := http.NewServeMux()
 	h.Register(mux)
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
+	srv := newTestServer(t, mux)
 
 	req, err := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("new request %s %s: %v", method, path, err)
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("%s %s: %v", method, path, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read answer of %s %s: %v", method, path, err)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("%s %s answered %q, not JSON: %v", method, path, raw, err)
-	}
-	return resp.StatusCode, resp.Header, decoded
+	return doJSON(t, req)
 }
 
 func TestEnvelopeShapes(t *testing.T) {
@@ -174,7 +158,7 @@ func TestTargetAlertsShape(t *testing.T) {
 	hs := newHarnessWithTargets(t, map[string]string{"team": "ops"})
 	hs.am.setAlerts(mkAlert("fp-a"))
 	hs.start(t)
-	waitAlerts(t, hs.poller, "billing", func(alerts []alertmanager.Alert) bool { return len(alerts) == 1 })
+	waitBillingAlerts(t, hs.poller, func(alerts []alertmanager.Alert) bool { return len(alerts) == 1 })
 
 	code, _, body := getJSON(t, hs.h, http.MethodGet, "/api/v1/targets/billing/alerts", "")
 	if code != http.StatusOK {
@@ -231,7 +215,7 @@ func TestTargetAlertsAfterSilencing(t *testing.T) {
 	hs := newHarnessWithTargets(t, nil)
 	hs.am.setAlerts(mkAlert("fp-a", "sil-1"), mkAlert("fp-b"))
 	hs.start(t)
-	waitAlerts(t, hs.poller, "billing", func(alerts []alertmanager.Alert) bool { return len(alerts) == 2 })
+	waitBillingAlerts(t, hs.poller, func(alerts []alertmanager.Alert) bool { return len(alerts) == 2 })
 
 	code, _, body := getJSON(t, hs.h, http.MethodGet, "/api/v1/targets/billing/alerts", "")
 	if code != http.StatusOK {

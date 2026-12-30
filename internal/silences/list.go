@@ -25,12 +25,14 @@ const apiV2SilencesPath = "/api/v2/silences"
 // surface.
 var passthroughParams = []string{"active", "silenced", "expired", "sort", "filter"}
 
-// handleSilences dispatches /api/v1/silences by method; the create endpoint
-// joins in a later change.
+// handleSilences dispatches /api/v1/silences by method, so a wrong method
+// answers the JSON envelope instead of the mux's plain text.
 func (h *Handler) handleSilences(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		h.listSilences(w, r)
+	case http.MethodPost:
+		h.createSilence(w, r)
 	default:
 		methodNotAllowed(w, http.MethodGet+", "+http.MethodPost)
 	}

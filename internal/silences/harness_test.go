@@ -12,9 +12,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/BigKAA/amrelay/internal/alertmanager"
 	"github.com/BigKAA/amrelay/internal/config"
@@ -115,8 +118,44 @@ func (s *amStub) requests(method, path string) []capturedRequest {
 type harness struct {
 	am     *amStub
 	poller *poller.Poller
+	reg    *prometheus.Registry
+	logs   *syncBuffer
 	h      *Handler
 	close  func()
+}
+
+// syncBuffer is a thread-safe log capture.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// handlerWithLogs returns a handler whose audit records land in the harness
+// log capture and whose metrics share the poller's registry.
+func (h *harness) handlerWithLogs(t *testing.T) *Handler {
+	t.Helper()
+	handler, err := New(Options{
+		Poller:   h.poller,
+		Registry: h.reg,
+		Logger:   slog.New(slog.NewJSONHandler(h.logs, nil)),
+		Now:      func() time.Time { return testNow },
+	})
+	if err != nil {
+		t.Fatalf("New with log capture: %v", err)
+	}
+	return handler
 }
 
 // newHarnessWithTargets builds a fork-mode poller with one target "billing"
@@ -137,7 +176,10 @@ func newHarnessWithTargets(t *testing.T, labels map[string]string, extra ...conf
 		ResolveAfter: 2,
 		Targets:      append([]config.Target{target}, extra...),
 	}
-	p, err := poller.New(poller.Options{Config: cfg, Logger: testLogger()})
+	// The default handler serves without metrics; the write tests build one
+	// with handlerWithLogs, which registers the collectors exactly once.
+	reg := prometheus.NewRegistry()
+	p, err := poller.New(poller.Options{Config: cfg, Registry: reg, Logger: testLogger()})
 	if err != nil {
 		t.Fatalf("poller.New: %v", err)
 	}
@@ -145,7 +187,7 @@ func newHarnessWithTargets(t *testing.T, labels map[string]string, extra ...conf
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	return &harness{am: am, poller: p, h: h, close: func() {}}
+	return &harness{am: am, poller: p, reg: reg, logs: &syncBuffer{}, h: h, close: func() {}}
 }
 
 // start runs the poller loop and returns a stop function.
@@ -168,18 +210,19 @@ func (h *harness) start(t *testing.T) {
 	t.Cleanup(h.close)
 }
 
-// waitAlerts waits until the target's published snapshot satisfies cond.
-func waitAlerts(t *testing.T, p *poller.Poller, target string, cond func([]alertmanager.Alert) bool) []alertmanager.Alert {
+// waitBillingAlerts waits until the billing target's published snapshot
+// satisfies cond (every write-path test silences on billing).
+func waitBillingAlerts(t *testing.T, p *poller.Poller, cond func([]alertmanager.Alert) bool) []alertmanager.Alert {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		alerts, ok := p.Alerts(target)
+		alerts, ok := p.Alerts("billing")
 		if ok && cond(alerts) {
 			return alerts
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("alert snapshot of %q never satisfied the condition", target)
+	t.Fatalf("the billing alert snapshot never satisfied the condition")
 	return nil
 }
 
@@ -196,6 +239,76 @@ func (h *harness) waitState(t *testing.T, target, want string) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("target %q never reached state %q", target, want)
+}
+
+// newTestServer mounts the handler's routes on a fresh httptest server, so
+// the requests resolve through a real ServeMux with path values.
+func newTestServer(t *testing.T, mux *http.ServeMux) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// doJSON performs one request and decodes the JSON answer.
+func doJSON(t *testing.T, req *http.Request) (int, http.Header, map[string]any) {
+	t.Helper()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", req.Method, req.URL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read answer of %s %s: %v", req.Method, req.URL, err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("%s %s answered %q, not JSON: %v", req.Method, req.URL, raw, err)
+	}
+	return resp.StatusCode, resp.Header, decoded
+}
+
+// decodeLastRecord parses the last log record of the capture (the audit
+// records are one JSON object per line).
+func decodeLastRecord(t *testing.T, logs string) map[string]any {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(logs), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		t.Fatalf("no log records captured")
+	}
+	var record map[string]any
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &record); err != nil {
+		t.Fatalf("last log record %q is not JSON: %v", lines[len(lines)-1], err)
+	}
+	return record
+}
+
+// opSeriesValue reads one pre-registered operation series from the
+// registry; a missing series is a failure, so the test also pins the
+// pre-registration contract.
+func opSeriesValue(t *testing.T, reg *prometheus.Registry, target, operation, result string) float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != MetricOperationsTotal {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			values := map[string]string{}
+			for _, l := range m.GetLabel() {
+				values[l.GetName()] = l.GetValue()
+			}
+			if values["target"] == target && values["operation"] == operation && values["result"] == result {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	t.Fatalf("series %s{target=%q,operation=%q,result=%q} is not registered", MetricOperationsTotal, target, operation, result)
+	return 0
 }
 
 // testNow is the fixed clock of the handler tests.

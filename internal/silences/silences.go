@@ -26,6 +26,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/BigKAA/amrelay/internal/poller"
 )
 
@@ -50,6 +52,8 @@ type Options struct {
 	// Poller is the source of the target states, the alert snapshots and
 	// the per-target Alertmanager clients. Required.
 	Poller *poller.Poller
+	// Registry receives the operation metrics; nil disables metrics.
+	Registry prometheus.Registerer
 	// Logger receives the audit records; nil uses slog.Default().
 	Logger *slog.Logger
 	// Now is the clock used for silence startsAt and duration endsAt; nil
@@ -60,9 +64,10 @@ type Options struct {
 // Handler serves the silence management API. Register the routes before the
 // API server starts.
 type Handler struct {
-	poller *poller.Poller
-	logger *slog.Logger
-	now    func() time.Time
+	poller  *poller.Poller
+	logger  *slog.Logger
+	now     func() time.Time
+	metrics *opMetrics // nil when the registry is nil
 }
 
 // Registrar is the route registration surface the handler needs. The Handle
@@ -72,7 +77,10 @@ type Registrar interface {
 	Handle(pattern string, handler http.Handler)
 }
 
-// New builds the handler.
+// New builds the handler and registers its metrics. The four operation
+// series of every target are pre-created at 0, so dashboards see a target
+// that never failed. An error names the registration problem (for example
+// two handlers built on one registry).
 func New(opts Options) (*Handler, error) {
 	if opts.Poller == nil {
 		return nil, errors.New("silences: poller is required")
@@ -85,10 +93,21 @@ func New(opts Options) (*Handler, error) {
 	if now == nil {
 		now = time.Now
 	}
+
+	var names []string
+	for _, s := range opts.Poller.Statuses() {
+		names = append(names, s.Target)
+	}
+	metrics, err := newOpMetrics(opts.Registry, names)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Handler{
-		poller: opts.Poller,
-		logger: logger,
-		now:    now,
+		poller:  opts.Poller,
+		logger:  logger,
+		now:     now,
+		metrics: metrics,
 	}, nil
 }
 
