@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // queryPath is the alert query endpoint, appended to the configured base URL.
@@ -36,6 +37,13 @@ const queryPath = "/alerts/query"
 // a few MiB at worst; 64 MiB leaves generous headroom while keeping a broken
 // or hostile endpoint from exhausting memory.
 const queryBodyLimit = 64 << 20 // 64 MiB
+
+// activeAlertsBudget bounds the WHOLE paged ActiveAlerts query, not a single
+// page: the step runs inline in the poll loop, so an unbounded paging loop
+// (100 pages at the per-request timeout) could stall one target's polling
+// for many minutes. Exceeding the budget surfaces as the returned error,
+// which the reconciler books as a failed attempt.
+const activeAlertsBudget = 60 * time.Second
 
 // ActiveAlertsCEL builds the CEL filter for the active alerts of one
 // provider: the statuses Keep treats as active. The status membership is
@@ -181,15 +189,25 @@ func buildQueryURL(base string) (string, error) {
 }
 
 // ActiveAlerts fetches every active alert of one provider: it pages through
-// the query endpoint, de-duplicates by fingerprint (the server sorts by time,
-// so rows can shift between pages; the first occurrence wins) and drops
-// entries with an empty fingerprint. Cancellation of the context surfaces as
-// the returned error.
+// the query endpoint, de-duplicates by fingerprint (the first occurrence
+// wins) and drops entries with an empty fingerprint. Cancellation of the
+// context surfaces as the returned error, and the whole paged query shares
+// the activeAlertsBudget on top of it.
 func (c *Client) ActiveAlerts(ctx context.Context, providerID string) ([]Alert, error) {
+	return c.activeAlerts(ctx, providerID, activeAlertsBudget)
+}
+
+// activeAlerts is ActiveAlerts with an explicit budget, so tests can shrink
+// it without a package-level knob (the tests run in parallel). The budget
+// wraps the caller's context: whichever deadline ends first stops the paging,
+// and the error wraps context.DeadlineExceeded when the budget ran out.
+func (c *Client) activeAlerts(ctx context.Context, providerID string, budget time.Duration) ([]Alert, error) {
 	const (
 		pageSize = 1000 // the server default; one row per alert
 		maxPages = 100  // defensive cap: 100k alerts is far beyond any real provider
 	)
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	cel := ActiveAlertsCEL(providerID)
 	seen := make(map[string]struct{})
 	var out []Alert

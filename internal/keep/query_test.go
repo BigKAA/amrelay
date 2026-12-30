@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -449,6 +450,55 @@ func TestQueryPageCap(t *testing.T) {
 	}
 	if q.count() != 100 {
 		t.Errorf("requests = %d, want exactly the 100 capped pages", q.count())
+	}
+}
+
+// TestActiveAlertsBudgetBoundsTheWholeQuery pins the overall budget of the
+// paged query: the budget wraps the whole paging loop, not one page. A full
+// first page followed by a second page that never arrives inside the
+// remaining budget fails the whole fetch with an error wrapping
+// context.DeadlineExceeded, even though the per-request client timeout is
+// far larger - without the budget, 100 pages would carry the per-request
+// timeout into the poll loop.
+func TestActiveAlertsBudgetBoundsTheWholeQuery(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int64
+	fps := make([]string, 1000)
+	for i := range fps {
+		fps[i] = fmt.Sprintf("fp-%03d", i)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if calls.Add(1) == 1 {
+			// A full page: the paging loop must come back for a second one.
+			_, _ = w.Write([]byte(pageJSON(2000, 0, fps...)))
+			return
+		}
+		// The second page outlasts the remaining budget; honor cancellation
+		// so the abandoned handler does not linger.
+		select {
+		case <-time.After(5 * time.Second):
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	c := mustQueryClient(t, srv.URL, "") // client timeout 10s, far above the budget
+
+	// The budget is generous enough that the first page and the round trip
+	// to the second request always fit inside it (a page decodes in
+	// milliseconds), so the deadline is guaranteed to hit during the second
+	// page: a too tiny budget could expire between the pages and skip the
+	// second request entirely under heavy -race load.
+	_, err := c.activeAlerts(context.Background(), "prov-1", time.Second)
+	if err == nil {
+		t.Fatal("activeAlerts succeeded past the budget, want an error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want errors.Is(err, context.DeadlineExceeded)", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Errorf("requests = %d, want 2 (the full first page plus the failed second)", n)
 	}
 }
 
