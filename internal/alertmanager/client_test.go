@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -666,7 +667,8 @@ func TestAlertsNon2xxOmitsBody(t *testing.T) {
 	}
 }
 
-// TestAlertsBodyTooLarge checks the 64 MiB response limit.
+// TestAlertsBodyTooLarge checks that a body beyond the response limit
+// (maxBodyBytes) is rejected and the error stays free of body content.
 func TestAlertsBodyTooLarge(t *testing.T) {
 	t.Parallel()
 	oversized := bytes.Repeat([]byte(" "), int(maxBodyBytes)+1024)
@@ -679,6 +681,88 @@ func TestAlertsBodyTooLarge(t *testing.T) {
 	_, err := c.Alerts(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "response exceeds") {
 		t.Fatalf("err = %v, want the response size limit error", err)
+	}
+}
+
+// TestAlertsBodyLimitBoundary pins the response body cap at 32 MiB: a body
+// of exactly maxBodyBytes bytes is accepted and one byte more is rejected,
+// both for a chunked body without Content-Length (the cap is enforced while
+// reading) and for a body with a Content-Length header (the cap is enforced
+// from the header before anything is read). The limit is asserted literally
+// so a silent constant change fails this test, and the error names the
+// limit without carrying any body content.
+func TestAlertsBodyLimitBoundary(t *testing.T) {
+	t.Parallel()
+
+	// Must match maxBodyBytes in client.go.
+	const wantLimit int64 = 32 << 20 // 32 MiB
+	const marker = "body-content-must-not-leak"
+
+	// exactBody is valid JSON of exactly the cap bytes: whitespace padding
+	// before an empty alert list.
+	exactBody := bytes.Repeat([]byte(" "), int(wantLimit))
+	copy(exactBody[int(wantLimit)-2:], "[]")
+
+	// overBody is one byte beyond the cap; the marker inside it proves the
+	// error text does not quote the body.
+	overBody := bytes.Repeat([]byte(" "), int(wantLimit)+1)
+	copy(overBody[len(overBody)-len(marker)-2:], marker)
+	copy(overBody[len(overBody)-2:], "[]")
+
+	// serveBody answers every request with body; withContentLength announces
+	// the size in the header, otherwise the response is flushed before the
+	// body so it goes out chunked without a Content-Length.
+	serveBody := func(t *testing.T, body []byte, withContentLength bool) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if withContentLength {
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			} else {
+				w.WriteHeader(http.StatusOK)
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+			}
+			_, _ = w.Write(body)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	for _, encoding := range []struct {
+		name              string
+		withContentLength bool
+	}{
+		{name: "chunked body without content length"},
+		{name: "body with content length", withContentLength: true},
+	} {
+		t.Run(encoding.name, func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("exactly the cap is accepted", func(t *testing.T) {
+				t.Parallel()
+				srv := serveBody(t, exactBody, encoding.withContentLength)
+				c := mustClient(t, Options{URLs: []string{srv.URL}, Timeout: time.Minute})
+				res := fetchAlerts(t, c)
+				if len(res.Alerts) != 0 {
+					t.Errorf("alerts = %d, want 0", len(res.Alerts))
+				}
+			})
+
+			t.Run("one byte over the cap is rejected", func(t *testing.T) {
+				t.Parallel()
+				srv := serveBody(t, overBody, encoding.withContentLength)
+				c := mustClient(t, Options{URLs: []string{srv.URL}, Timeout: time.Minute})
+				_, err := c.Alerts(context.Background())
+				want := "response exceeds the " + strconv.FormatInt(wantLimit, 10) + " byte limit"
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("err = %v, want it to contain %q", err, want)
+				}
+				if strings.Contains(err.Error(), marker) {
+					t.Fatalf("err leaks the response body: %v", err)
+				}
+			})
+		})
 	}
 }
 

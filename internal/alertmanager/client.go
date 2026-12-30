@@ -43,10 +43,15 @@ import (
 var ErrAllDown = errors.New("alertmanager: all urls are down")
 
 const (
-	// maxBodyBytes caps one response body: the budget is 5000 alerts per
-	// target and 256 MiB of process memory, so a runaway Alertmanager must
-	// not exhaust the relay.
-	maxBodyBytes int64 = 64 << 20 // 64 MiB
+	// maxBodyBytes caps one response body. It is a safety net against a
+	// runaway or malicious Alertmanager, not a feature: the heaviest
+	// legitimate body is about 15 MiB (5000 alerts with rich annotations),
+	// so 32 MiB leaves more than twice that, and a body at the cap
+	// transiently costs about three times its size (the raw read buffer,
+	// the decoder growth and the decoded alert list). With 50 targets
+	// polling at once, 64 MiB caps could blow the 256 MiB process memory
+	// budget; 32 MiB keeps it.
+	maxBodyBytes int64 = 32 << 20 // 32 MiB
 
 	alertsPath = "/api/v2/alerts"
 )
@@ -263,6 +268,12 @@ func (c *Client) fetchAlerts(ctx context.Context, base string) ([]Alert, time.Du
 		// Deliberately without the body: error texts end up on the
 		// unauthenticated status endpoint.
 		return nil, time.Since(start), fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+
+	// When the size is already known from the headers, fail before reading
+	// (and before allocating) instead of stopping mid-body.
+	if resp.ContentLength > maxBodyBytes {
+		return nil, time.Since(start), fmt.Errorf("response exceeds the %d byte limit", maxBodyBytes)
 	}
 
 	data, err := readLimited(resp.Body, maxBodyBytes)
