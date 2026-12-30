@@ -177,7 +177,9 @@ func TestActiveAlertsCEL(t *testing.T) {
 
 // TestQueryRequestShape pins the request the client produces: POST to
 // {base}/alerts/query with the fixed headers and the JSON body carrying the
-// CEL and the paging window.
+// CEL, the paging window and the fingerprint-ascending page order the
+// paged fetch needs (a real Keep honors the sort_options element; without
+// it pages come in the server default order and rows shift between pages).
 func TestQueryRequestShape(t *testing.T) {
 	t.Parallel()
 	q := newQueryServer(t, func(int) (int, string) { return http.StatusOK, pageJSON(0, 0) })
@@ -209,6 +211,10 @@ func TestQueryRequestShape(t *testing.T) {
 	}
 	if body.Limit != 1000 || body.Offset != 0 {
 		t.Errorf("paging = %d/%d, want 1000/0", body.Limit, body.Offset)
+	}
+	if len(body.SortOptions) != 1 ||
+		body.SortOptions[0].SortBy != "fingerprint" || body.SortOptions[0].SortDir != "asc" {
+		t.Errorf("sort_options = %+v, want exactly [{fingerprint asc}]", body.SortOptions)
 	}
 }
 

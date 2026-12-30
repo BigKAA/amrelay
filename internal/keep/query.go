@@ -105,10 +105,11 @@ type QueryPage struct {
 }
 
 // QueryAlerts runs one query page: POST {base}/alerts/query with the CEL
-// filter and the paging window. A 2xx answer decodes into QueryPage; every
-// other status returns an *HTTPError that classifies through Retryable.
+// filter, the paging window and the fingerprint-ascending page order (see
+// fingerprintSort). A 2xx answer decodes into QueryPage; every other status
+// returns an *HTTPError that classifies through Retryable.
 func (c *Client) QueryAlerts(ctx context.Context, cel string, limit, offset int) (*QueryPage, error) {
-	body, err := json.Marshal(queryRequest{CEL: cel, Limit: limit, Offset: offset})
+	body, err := json.Marshal(queryRequest{CEL: cel, Limit: limit, Offset: offset, SortOptions: fingerprintSort})
 	if err != nil {
 		return nil, fmt.Errorf("keep: render query request: %w", err)
 	}
@@ -150,11 +151,27 @@ func (c *Client) QueryAlerts(ctx context.Context, cel string, limit, offset int)
 	return page, nil
 }
 
+// sortOption is one sort instruction of the query request body.
+type sortOption struct {
+	SortBy  string `json:"sort_by"`
+	SortDir string `json:"sort_dir"`
+}
+
+// fingerprintSort is the stable page order of the paged query: rows sorted
+// by fingerprint ascending. Without it Keep answers pages in its server
+// default order (timestamp desc), so a row can shift between pages while the
+// pager walks the offsets and be served twice or never. A real Keep honors
+// the sort_options element of the request body (verified with 1200 alerts:
+// the first page returned the smallest fingerprints in order); the
+// de-duplication in activeAlerts stays as a defense anyway.
+var fingerprintSort = []sortOption{{SortBy: "fingerprint", SortDir: "asc"}}
+
 // queryRequest is the request body of the query endpoint.
 type queryRequest struct {
-	CEL    string `json:"cel"`
-	Limit  int    `json:"limit"`
-	Offset int    `json:"offset"`
+	CEL         string       `json:"cel"`
+	Limit       int          `json:"limit"`
+	Offset      int          `json:"offset"`
+	SortOptions []sortOption `json:"sort_options,omitempty"`
 }
 
 // newQueryRequest builds the POST request with the same fixed headers as the
@@ -189,10 +206,12 @@ func buildQueryURL(base string) (string, error) {
 }
 
 // ActiveAlerts fetches every active alert of one provider: it pages through
-// the query endpoint, de-duplicates by fingerprint (the first occurrence
-// wins) and drops entries with an empty fingerprint. Cancellation of the
-// context surfaces as the returned error, and the whole paged query shares
-// the activeAlertsBudget on top of it.
+// the query endpoint in the stable fingerprint-ascending order the request
+// asks for (fingerprintSort), so a row cannot shift between pages;
+// de-duplication by fingerprint stays as a defense (the first occurrence
+// wins) and entries with an empty fingerprint are dropped. Cancellation of
+// the context surfaces as the returned error, and the whole paged query
+// shares the activeAlertsBudget on top of it.
 func (c *Client) ActiveAlerts(ctx context.Context, providerID string) ([]Alert, error) {
 	return c.activeAlerts(ctx, providerID, activeAlertsBudget)
 }
