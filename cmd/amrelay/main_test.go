@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -321,23 +320,23 @@ telemetry:
 	}
 }
 
-// Regression for the first-signal delivery race: main() wires the context
-// through signal.NotifyContext, so the first SIGINT arms ctx.Done() AND lands
-// in runServe's own channel at the same time. When runServe's select woke on
-// ctx.Done() and skipped the signal case, the second-signal fast exit was
-// never armed and the process drained to exit code 0 despite Ctrl+C pressed
-// again. The loop makes that racy first delivery happen repeatedly: without
-// the re-check roughly half of the iterations return 0, so ten runs fail with
-// near certainty.
-func TestServeSignalThroughNotifyContextAlwaysExits130(t *testing.T) {
+// Regression for the real process wiring: dispatch registers the only signal
+// sink of the process, so the first SIGINT deterministically wakes the signal
+// case of runServe and arms the second-signal fast exit, and the second SIGINT
+// lands in the freed buffer slot. This exercises the production path end to
+// end: dispatch with a Background context plus real SIGINTs delivered to the
+// process. The loop repeats the delivery so a wiring regression cannot hide
+// behind one lucky iteration. Signals are process-wide, so this test never
+// runs in parallel with anything else that relies on them.
+func TestServeRealWiringExits130(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
-			runOneNotifyContextIteration(t)
+			runOneRealSignalIteration(t)
 		})
 	}
 }
 
-func runOneNotifyContextIteration(t *testing.T) {
+func runOneRealSignalIteration(t *testing.T) {
 	telemetryPort := reservePort(t)
 	apiPort := reservePort(t)
 	path := writeTempConfig(t, `
@@ -355,14 +354,11 @@ telemetry:
   listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
 `)
 
-	// The same wiring as main(): the context cancels on the very signal that
-	// also lands in runServe's own channel.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT)
-	defer stop()
-
+	// The same wiring as main(): a Background context, so the channel
+	// registered by dispatch is the only signal sink of the process.
 	done := make(chan int, 1)
 	go func() {
-		done <- dispatch(ctx, []string{"--config", path}, io.Discard, io.Discard)
+		done <- dispatch(context.Background(), []string{"--config", path}, io.Discard, io.Discard)
 	}()
 
 	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
@@ -398,14 +394,14 @@ telemetry:
 	}
 }
 
-// Deterministic regression for the first-signal delivery race: main() wires
-// the context through signal.NotifyContext, so one SIGINT makes ctx.Done()
-// and runServe's own channel ready at the same moment and the select may
-// wake on either side. The injected channel reproduces that exactly: both
-// stop sources are ready before the select runs, and the signal sits in the
-// buffered channel when the context branch wins. Without the non-blocking
-// re-check the select picks ctx.Done() about half of the time and the
-// process drains to code 0, so twenty iterations fail with near certainty.
+// Deterministic check of the combined stop path that still exists: a caller
+// cancels the context and delivers signals at the same moment (orchestrator
+// stop while an operator presses Ctrl+C). The injected channel reproduces
+// that exactly: both stop sources are ready before the select runs, and the
+// first signal sits in the buffered channel when the context branch wins.
+// Without the non-blocking re-check the select wakes on ctx.Done() about half
+// of the time, the second-signal fast exit stays unarmed and the process
+// drains to code 0, so twenty iterations fail with near certainty.
 func TestSecondSignalArmsFastExitWhenContextCancelledToo(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
@@ -451,6 +447,59 @@ telemetry:
 				t.Fatal("serve did not exit")
 			}
 		})
+	}
+}
+
+// The remaining combined path: the context is cancelled first (orchestrator
+// stop) and a SIGINT arrives only afterwards, while the graceful shutdown is
+// already draining. runServe must still stop gracefully with exit code 0 and
+// must not hang: a single late signal has no second-signal fast exit to arm.
+func TestContextCancelledFirstLateSignalStopsGracefully(t *testing.T) {
+	telemetryPort := reservePort(t)
+	apiPort := reservePort(t)
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: k
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+shutdown_timeout: 2s
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	sigs := make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan int, 1)
+	go func() {
+		done <- runServe(ctx, sigs, []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
+	waitHealthy(t, telemetryURL+"/healthz")
+
+	// Cancel first and give runServe time to observe it, so the signal below
+	// arrives strictly after the shutdown started. The outcome is exit 0 for
+	// every interleaving: with one signal in flight even an armed fast exit
+	// still waits for the graceful shutdown to finish.
+	cancel()
+	time.Sleep(200 * time.Millisecond)
+
+	sigs <- syscall.SIGINT
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 for a graceful stop after context cancellation", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not stop after the cancelled context and the late signal")
 	}
 }
 

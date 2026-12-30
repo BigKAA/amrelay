@@ -34,9 +34,12 @@ import (
 var version = "dev"
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	if code := dispatch(ctx, os.Args[1:], os.Stdout, os.Stderr); code != 0 {
+	// The signal channel is registered exactly once, inside dispatch: two
+	// concurrent registrations would deliver a single SIGINT to both sinks,
+	// the first signal could occupy the single buffer slot of dispatch's
+	// channel, and the second Ctrl+C would be dropped. dispatch's context
+	// parameter remains the cancellation path for orchestrators and tests.
+	if code := dispatch(context.Background(), os.Args[1:], os.Stdout, os.Stderr); code != 0 {
 		os.Exit(code)
 	}
 }
@@ -234,13 +237,13 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	signalled := false
 	select {
 	case <-ctx.Done():
-		// dispatch() cancels nothing itself, but main() wires the context
-		// through signal.NotifyContext: one SIGINT makes ctx.Done() and the
-		// signals channel ready at the same moment, and the select may wake
-		// on either side. Re-check the buffered channel without blocking so
-		// the second-signal fast exit still arms. A pure context cancellation
-		// (orchestrator, tests) finds nothing in the channel and keeps the
-		// drain-to-completion contract.
+		// A caller may cancel the context and deliver a signal at the same
+		// moment (orchestrator stop while an operator presses Ctrl+C): both
+		// select cases become ready and the select may wake on either side.
+		// Re-check the buffered channel without blocking so the second-signal
+		// fast exit still arms. A pure context cancellation (orchestrator,
+		// tests) finds nothing in the channel and keeps the drain-to-completion
+		// contract.
 		select {
 		case <-sigs:
 			signalled = true
