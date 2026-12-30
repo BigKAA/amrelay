@@ -118,6 +118,7 @@ func (h *Handler) Register(r Registrar) {
 	r.Handle("/api/v1/targets", http.HandlerFunc(h.handleTargets))
 	r.Handle("/api/v1/targets/{target}/alerts", http.HandlerFunc(h.handleTargetAlerts))
 	r.Handle("/api/v1/silences", http.HandlerFunc(h.handleSilences))
+	r.Handle("/api/v1/silences/{target}/{id}", http.HandlerFunc(h.handleSilenceByID))
 }
 
 // successEnvelope is the answer of every successful call.
