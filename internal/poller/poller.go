@@ -1,0 +1,361 @@
+// Package poller runs the polling loop of amrelay: one goroutine per target
+// fetches the alerts of its Alertmanager HA cluster with the alertmanager
+// client, feeds successful polls into the per-target state tracker, and
+// publishes Prometheus metrics and a status snapshot for telemetry.
+//
+// Loop: Run starts one goroutine per target. Each goroutine polls
+// immediately, then on every tick of the target poll interval; a slow or
+// hanging target never delays another target because the goroutines share no
+// locks on the hot path. In-flight requests are bound to the run context, so
+// cancelling it stops every goroutine promptly (the serve shutdown relies on
+// this).
+//
+// FR-T3 guarantee: when every URL of a target is unreachable, the client
+// reports ErrAllDown and the poller does not touch the tracker and emits no
+// events. The alert state freezes until at least one URL answers again, so a
+// full outage never produces false resolved alerts. A poll where at least
+// one URL answered is a successful poll even on an HA cluster with failing
+// members: its per-URL failures are visible in the snapshot and the
+// amrelay_poll_total{result="partial"} series.
+//
+// Concurrency: one goroutine owns one tracker (a tracker is not safe for
+// concurrent use) and copies Counts() into the snapshot it owns. The only
+// state shared with other goroutines is the per-target snapshot published
+// through an atomic pointer and the Prometheus metrics, both safe for
+// lock-free reads (FR-O3): telemetry reads Statuses without waiting on any
+// worker lock.
+package poller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/BigKAA/amrelay/internal/alertmanager"
+	"github.com/BigKAA/amrelay/internal/config"
+	"github.com/BigKAA/amrelay/internal/state"
+)
+
+// Options configures the poller.
+type Options struct {
+	// Config is the validated configuration; Mode, ResolveAfter,
+	// RefreshInterval and Targets are used.
+	Config *config.Config
+	// Registry receives the poller metrics; nil disables metrics.
+	Registry prometheus.Registerer
+	// Logger receives lifecycle and failure logs; nil uses slog.Default().
+	Logger *slog.Logger
+	// UserAgent is forwarded to the Alertmanager client; optional.
+	UserAgent string
+	// Events is called from the target goroutine after each poll that
+	// produced events; it must return quickly. Optional.
+	Events func(target string, batch []state.Event)
+	// Now is the clock used for poll times; nil means time.Now. For tests.
+	Now func() time.Time
+}
+
+// Poller runs one polling loop per configured target.
+type Poller struct {
+	logger  *slog.Logger
+	events  func(target string, batch []state.Event)
+	now     func() time.Time
+	metrics *pollMetrics
+	targets []*targetWorker
+}
+
+// targetWorker is the per-target state: the client and tracker it owns, the
+// published snapshot, and the loop bookkeeping owned by its goroutine.
+type targetWorker struct {
+	name     string
+	client   *alertmanager.Client
+	tracker  *state.Tracker
+	interval time.Duration
+	refresh  time.Duration
+
+	snapshot atomic.Pointer[Status]
+
+	// Everything below is owned by the target goroutine only.
+	failures    int       // consecutive polls with every URL down
+	wasDown     bool      // the previous poll was fully down
+	lastRefresh time.Time // start time of the last refresh poll
+	firing      int       // carried into the snapshot across failed polls
+	suppressed  int
+}
+
+// New validates the configuration and builds one Alertmanager client and one
+// state tracker per target, then registers the metrics. It returns an error
+// naming the target when a target has no URLs, when the client or tracker
+// constructors reject the options, or when the metrics cannot be registered
+// (for example two pollers built on one registry). Zero targets is valid:
+// Run then just waits for its context.
+func New(opts Options) (*Poller, error) {
+	if opts.Config == nil {
+		return nil, errors.New("poller: config is required")
+	}
+	cfg := opts.Config
+	if cfg.Mode != state.ModeClassic && cfg.Mode != state.ModeFork {
+		return nil, fmt.Errorf("poller: unknown mode %q, want %q or %q", cfg.Mode, state.ModeClassic, state.ModeFork)
+	}
+	if cfg.ResolveAfter < 1 {
+		return nil, fmt.Errorf("poller: resolve_after must be at least 1, got %d", cfg.ResolveAfter)
+	}
+
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+
+	targets := make([]*targetWorker, 0, len(cfg.Targets))
+	for i := range cfg.Targets {
+		w, err := newTargetWorker(cfg, &cfg.Targets[i], opts.UserAgent)
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, w)
+	}
+
+	metrics, err := newPollMetrics(opts.Registry, workerNames(targets))
+	if err != nil {
+		return nil, err
+	}
+
+	return &Poller{
+		logger:  logger,
+		events:  opts.Events,
+		now:     now,
+		metrics: metrics,
+		targets: targets,
+	}, nil
+}
+
+// workerNames lists the target names in configuration order.
+func workerNames(targets []*targetWorker) []string {
+	names := make([]string, len(targets))
+	for i, w := range targets {
+		names[i] = w.name
+	}
+	return names
+}
+
+// newTargetWorker builds the client and tracker of one target; every error
+// names the target.
+func newTargetWorker(cfg *config.Config, t *config.Target, userAgent string) (*targetWorker, error) {
+	if len(t.URLs) == 0 {
+		return nil, fmt.Errorf("poller: target %q: at least one url is required", t.Name)
+	}
+	if t.PollInterval.Duration <= 0 {
+		// Guard the ticker: config validation and defaults normally fill
+		// the interval, but the poller must never panic on a hand-built
+		// configuration.
+		return nil, fmt.Errorf("poller: target %q: poll_interval must be positive, got %s", t.Name, t.PollInterval.Duration)
+	}
+	client, err := alertmanager.New(alertmanager.Options{
+		URLs:               t.URLs,
+		Username:           t.Username,
+		Password:           t.Password,
+		BearerToken:        t.BearerToken,
+		Headers:            t.Headers,
+		CAFile:             t.CAFile,
+		InsecureSkipVerify: t.InsecureSkipVerify,
+		ServerName:         t.ServerName,
+		Timeout:            t.Timeout.Duration,
+		Filter:             t.Filter,
+		UserAgent:          userAgent,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("poller: target %q: %w", t.Name, err)
+	}
+	tracker, err := state.NewTracker(state.Options{Mode: cfg.Mode, ResolveAfter: cfg.ResolveAfter})
+	if err != nil {
+		return nil, fmt.Errorf("poller: target %q: %w", t.Name, err)
+	}
+
+	w := &targetWorker{
+		name:     t.Name,
+		client:   client,
+		tracker:  tracker,
+		interval: t.PollInterval.Duration,
+		refresh:  cfg.RefreshInterval.Duration,
+	}
+	w.snapshot.Store(initialStatus(t))
+	return w, nil
+}
+
+// initialStatus builds the pre-first-poll snapshot: every URL unknown, no
+// poll recorded yet.
+func initialStatus(t *config.Target) *Status {
+	s := &Status{Target: t.Name, URLs: make([]URLStatus, len(t.URLs))}
+	for i, u := range t.URLs {
+		s.URLs[i] = URLStatus{URL: u, State: URLUnknown}
+	}
+	return s
+}
+
+// Run starts one goroutine per target and blocks until ctx is done and every
+// target goroutine has returned. With zero targets it just waits for ctx.
+func (p *Poller) Run(ctx context.Context) {
+	if len(p.targets) == 0 {
+		<-ctx.Done()
+		return
+	}
+	var wg sync.WaitGroup
+	for _, w := range p.targets {
+		wg.Add(1)
+		go func(w *targetWorker) {
+			defer wg.Done()
+			w.run(ctx, p)
+		}(w)
+	}
+	wg.Wait()
+}
+
+// Statuses returns a copy of the status snapshot of every target, sorted by
+// target name. The copies are deep enough that mutating a returned value
+// never changes what the next call returns.
+func (p *Poller) Statuses() []Status {
+	out := make([]Status, 0, len(p.targets))
+	for _, w := range p.targets {
+		out = append(out, w.snapshot.Load().clone())
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Target < out[j].Target })
+	return out
+}
+
+// run polls immediately and then on every interval tick until ctx is done.
+func (w *targetWorker) run(ctx context.Context, p *Poller) {
+	if ctx.Err() != nil {
+		return
+	}
+	w.poll(ctx, p)
+	if ctx.Err() != nil {
+		return
+	}
+	ticker := time.NewTicker(w.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			w.poll(ctx, p)
+		}
+	}
+}
+
+// poll performs one cycle: fetch, record metrics, update the tracker on
+// success (never on a full outage, FR-T3) and publish the snapshot.
+func (w *targetWorker) poll(ctx context.Context, p *Poller) {
+	start := p.now()
+	result, err := w.client.Alerts(ctx)
+	duration := p.now().Sub(start)
+
+	answered := 0
+	urls := make([]URLStatus, len(result.Endpoints))
+	for i, e := range result.Endpoints {
+		if e.Err != nil {
+			urls[i] = URLStatus{URL: e.URL, State: URLDown, Error: e.Err.Error()}
+			continue
+		}
+		urls[i] = URLStatus{URL: e.URL, State: URLUp}
+		answered++
+	}
+	up := answered > 0
+
+	outcome := ResultError
+	switch {
+	case answered == len(result.Endpoints) && answered > 0:
+		outcome = ResultSuccess
+	case answered > 0:
+		outcome = ResultPartial
+	}
+	p.metrics.record(w.name, outcome, duration)
+	p.metrics.setUp(w.name, up)
+
+	status := &Status{
+		Target:       w.name,
+		URLs:         urls,
+		Up:           up,
+		LastPoll:     start,
+		LastDuration: duration,
+		Firing:       w.firing,
+		Suppressed:   w.suppressed,
+	}
+
+	if err != nil {
+		// Every URL is down: the alert state must not change (FR-T3), so
+		// the tracker is not called and no events are emitted.
+		w.failures++
+		status.ConsecutiveFailures = w.failures
+		status.LastError = err.Error()
+		w.logDown(p.logger, errTexts(result.Endpoints))
+	} else {
+		if w.wasDown {
+			p.logger.Info("target is back up", "target", w.name, "failures", w.failures)
+		}
+		w.wasDown = false
+		w.failures = 0
+		w.applySuccessfulPoll(start, result.Alerts, status, p)
+	}
+
+	w.snapshot.Store(status)
+}
+
+// applySuccessfulPoll feeds the tracker, emits events and fills the counting
+// fields of the snapshot.
+func (w *targetWorker) applySuccessfulPoll(start time.Time, alerts []alertmanager.Alert, status *Status, p *Poller) {
+	refresh := w.refresh > 0 && start.Sub(w.lastRefresh) >= w.refresh
+	if refresh {
+		w.lastRefresh = start
+	}
+	batch := w.tracker.Apply(state.Poll{Time: start, Alerts: alerts, Refresh: refresh})
+	firing, suppressed := w.tracker.Counts()
+	w.firing, w.suppressed = firing, suppressed
+	status.Firing, status.Suppressed = firing, suppressed
+
+	if len(batch) == 0 {
+		return
+	}
+	if p.events != nil {
+		p.events(w.name, batch)
+	}
+	counts := make(map[string]int, len(batch))
+	for _, e := range batch {
+		counts[e.Status]++
+	}
+	p.logger.Debug("events batch", "target", w.name, "counts", counts)
+}
+
+// logDown logs the transition to a fully down target at Warn and repeated
+// failures at Debug.
+func (w *targetWorker) logDown(logger *slog.Logger, urlErrors []string) {
+	if !w.wasDown {
+		logger.Warn("target is down", "target", w.name, "url_errors", urlErrors)
+	} else {
+		logger.Debug("target is still down", "target", w.name, "consecutive_failures", w.failures, "url_errors", urlErrors)
+	}
+	w.wasDown = true
+}
+
+// errTexts renders the per-URL errors of a poll for logs; the URL is
+// included because the error text alone (e.g. "unexpected status 500") does
+// not identify the member.
+func errTexts(endpoints []alertmanager.EndpointResult) []string {
+	out := make([]string, 0, len(endpoints))
+	for _, e := range endpoints {
+		if e.Err != nil {
+			out = append(out, e.URL+": "+e.Err.Error())
+		}
+	}
+	return out
+}
