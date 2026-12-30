@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -290,6 +291,50 @@ func TestIntegrationRetryWithBackoff(t *testing.T) {
 	second := rec.request(1).body
 	if first != second {
 		t.Errorf("the retried payload changed:\n%s\n%s", first, second)
+	}
+}
+
+// TestIntegrationRetryableStatusClassificationThroughRealClient runs the
+// retryable 429 and 408 statuses through the real Keep client against the
+// emulator: each answer is retried once and the batch is delivered on the
+// second request, so the classification survives the real client and not
+// only the Retryable table.
+func TestIntegrationRetryableStatusClassificationThroughRealClient(t *testing.T) {
+	t.Parallel()
+	for _, code := range []int{http.StatusTooManyRequests, http.StatusRequestTimeout} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			t.Parallel()
+			rec, srv := newKeepRecorder(t, http.StatusAccepted)
+			rec.mu.Lock()
+			rec.failFirst = 1
+			rec.failStatus = code
+			rec.mu.Unlock()
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			serveOn(t, srv, ln)
+
+			cfg := testConfig("http://"+ln.Addr().String(), 10, "billing")
+			d, _ := newDispatcher(t, Options{
+				Config:  cfg,
+				Backoff: func(int) time.Duration { return 2 * time.Millisecond },
+			})
+			d.Start()
+			t.Cleanup(cleanupShutdown(d))
+
+			if !d.Enqueue("billing", batch(state.StatusFiring, "fp-1", "fp-2")) {
+				t.Fatal("enqueue failed")
+			}
+			waitForStatus(t, d, "billing", func(s Status) bool { return s.Sent == 2 && s.Retries == 1 })
+
+			if rec.count() != 2 {
+				t.Fatalf("requests = %d, want exactly two: the %d answer then the delivery", rec.count(), code)
+			}
+			if rec.request(0).body != rec.request(1).body {
+				t.Errorf("the retried payload changed:\n%s\n%s", rec.request(0).body, rec.request(1).body)
+			}
+		})
 	}
 }
 

@@ -710,6 +710,7 @@ func TestShutdownDrainsQueuedBatch(t *testing.T) {
 		},
 	})
 	d.Start()
+	t.Cleanup(cleanupShutdown(d))
 
 	if !d.Enqueue("billing", batch(state.StatusFiring, "fp-1", "fp-2")) {
 		t.Fatal("enqueue failed")
@@ -767,6 +768,7 @@ func TestShutdownDeadlineCountsLeftoversAsFailed(t *testing.T) {
 		},
 	})
 	d.Start()
+	t.Cleanup(cleanupShutdown(d))
 
 	if !d.Enqueue("billing", batch(state.StatusFiring, "fp-1", "fp-2")) {
 		t.Fatal("enqueue batch 1 failed")

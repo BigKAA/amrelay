@@ -378,18 +378,22 @@ func TestQASharedKeepURLIndependentTargets(t *testing.T) {
 }
 
 // TestQABackoffCancellationPrompt shuts a dispatcher down while its worker
-// sits in a default backoff wait: the wait is cut short and Shutdown returns
-// with the context error well within the schedule's 1s first step, and the
-// in-flight batch is counted as lost at shutdown.
+// sits in a default backoff wait (not inside a send): the wait is cut short
+// and Shutdown returns with the context error well within the schedule's 1s
+// first step, the failed attempt is counted under the error reason, the batch
+// is counted as lost at shutdown on the registry, and no further send attempt
+// happens after the aborted one.
 func TestQABackoffCancellationPrompt(t *testing.T) {
 	t.Parallel()
+	reg := prometheus.NewRegistry()
 	cfg := testConfig("http://keep.example:8080", 10, "billing")
 	sender := &funcSender{fn: func(context.Context, int, string) error {
 		return &keep.HTTPError{StatusCode: http.StatusInternalServerError}
 	}}
 	// No injected Backoff: the default 1s, 2s, 4s ... schedule is in effect.
 	d, _ := newDispatcher(t, Options{
-		Config: cfg,
+		Config:   cfg,
+		Registry: reg,
 		NewSender: func(_ config.Target) (Sender, error) {
 			return sender, nil
 		},
@@ -418,6 +422,18 @@ func TestQABackoffCancellationPrompt(t *testing.T) {
 	s := findStatus(t, d.Statuses(), "billing")
 	if s.Failed != 2 || s.Sent != 0 || s.QueueDepth != 0 {
 		t.Errorf("status = %+v, want the in-flight batch counted as lost at shutdown", s)
+	}
+	// The budget landed inside the backoff wait: the 500 attempt is counted
+	// under the error reason and the batch is lost under the shutdown reason.
+	if v, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonShutdown}); !ok || v != 2 {
+		t.Errorf("failed{shutdown} = %v (found %v), want the 2-event batch", v, ok)
+	}
+	if v, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonError}); !ok || v != 2 {
+		t.Errorf("failed{error} = %v (found %v), want the failed 500 attempt of the 2-event batch", v, ok)
+	}
+	// No further send attempt after the aborted one.
+	if calls := len(sender.recorded()); calls != 1 {
+		t.Errorf("send calls = %d, want exactly the aborted attempt with the shutdown landing in the backoff wait", calls)
 	}
 }
 
@@ -641,6 +657,155 @@ func TestQAEnqueueAfterShutdownStartedIsNotCounted(t *testing.T) {
 	}
 	if len(sender.recorded()) != 1 {
 		t.Errorf("send calls = %d, want 1", len(sender.recorded()))
+	}
+}
+
+// TestQAConcurrencyInvariantWithShutdownInterleaved hammers one target from
+// several producer goroutines while the worker drains and Shutdown
+// interleaves mid-stream. Afterwards the accounting invariant holds:
+// sent + failed + dropped + depth equals the number of events accepted by
+// Enqueue (events refused after shutdown are not counted anywhere), every
+// accepted batch is delivered exactly once in the producer's sequence order,
+// and refused batches are never delivered.
+func TestQAConcurrencyInvariantWithShutdownInterleaved(t *testing.T) {
+	t.Parallel()
+	const (
+		producers          = 8
+		batchesPerProducer = 60
+		batchSize          = 2
+	)
+
+	cfg := testConfig("http://keep.example:8080", 500, "billing")
+	sender := &funcSender{}
+	d, _ := newDispatcher(t, Options{
+		Config: cfg,
+		NewSender: func(_ config.Target) (Sender, error) {
+			return sender, nil
+		},
+		Backoff: func(int) time.Duration { return time.Millisecond },
+	})
+	d.Start()
+
+	var mu sync.Mutex
+	accepted := make(map[int][]int, producers) // producer -> accepted sequence numbers
+	refused := make(map[int][]int, producers)  // producer -> refused sequence numbers
+
+	// Shutdown interleaves mid-stream: it starts once the worker is busy
+	// delivering and drains everything accepted within a generous budget.
+	producerGate := make(chan struct{})
+	shutdownErr := make(chan error, 1)
+	go func() {
+		<-producerGate
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		shutdownErr <- d.Shutdown(ctx)
+	}()
+
+	var wg sync.WaitGroup
+	for p := 0; p < producers; p++ {
+		wg.Add(1)
+		go func(p int) {
+			defer wg.Done()
+			for seq := 0; seq < batchesPerProducer; seq++ {
+				// Pace the producers so the stream outlasts the shutdown
+				// gate: batches enqueued after the shutdown started are
+				// refused and must not be counted anywhere.
+				time.Sleep(200 * time.Microsecond)
+				fps := make([]string, 0, batchSize)
+				for j := 0; j < batchSize; j++ {
+					fps = append(fps, fmt.Sprintf("fp-%d-%d-%d", p, seq, j))
+				}
+				ok := d.Enqueue("billing", batch(state.StatusFiring, fps...))
+				mu.Lock()
+				if ok {
+					accepted[p] = append(accepted[p], seq)
+				} else {
+					refused[p] = append(refused[p], seq)
+				}
+				mu.Unlock()
+			}
+		}(p)
+	}
+
+	waitUntil(t, "the worker to start delivering", func() bool { return len(sender.recorded()) >= 1 })
+	close(producerGate)
+	wg.Wait()
+	if err := <-shutdownErr; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	mu.Lock()
+	acceptedEvents := 0
+	for p := 0; p < producers; p++ {
+		acceptedEvents += len(accepted[p]) * batchSize
+		refusedEvents := len(refused[p]) * batchSize
+		t.Logf("producer %d: %d batches accepted, %d refused", p, len(accepted[p]), len(refused[p]))
+		if refusedEvents == 0 {
+			t.Errorf("producer %d: nothing refused, want the interleaved shutdown to refuse some batches", p)
+		}
+	}
+	mu.Unlock()
+
+	s := findStatus(t, d.Statuses(), "billing")
+	if got := s.Sent + s.Failed + s.Dropped + s.QueueDepth; got != int64(acceptedEvents) {
+		t.Errorf("sent(%d) + failed(%d) + dropped(%d) + depth(%d) = %d, want the %d accepted events",
+			s.Sent, s.Failed, s.Dropped, s.QueueDepth, got, acceptedEvents)
+	}
+	if s.QueueDepth != 0 {
+		t.Errorf("queue depth = %d, want 0 after Shutdown drained the queues", s.QueueDepth)
+	}
+
+	// Every request body is one batch of one producer: collect the delivered
+	// sequences per producer in request order.
+	pattern := regexp.MustCompile(`fp-(\d+)-(\d+)-\d+`)
+	delivered := make([]map[int]bool, producers)
+	order := make([][]int, producers)
+	for i := range delivered {
+		delivered[i] = make(map[int]bool, batchesPerProducer)
+	}
+	for _, call := range sender.recorded() {
+		matches := pattern.FindAllStringSubmatch(call.body, -1)
+		if len(matches) == 0 {
+			t.Fatalf("a request body carries no tagged event: %s", call.body)
+		}
+		p, _ := strconv.Atoi(matches[0][1])
+		seq, _ := strconv.Atoi(matches[0][2])
+		for _, m := range matches {
+			mp, _ := strconv.Atoi(m[1])
+			ms, _ := strconv.Atoi(m[2])
+			if mp != p || ms != seq {
+				t.Fatalf("a request body mixes the batches of producers or sequences: %s", call.body)
+			}
+		}
+		order[p] = append(order[p], seq)
+		delivered[p][seq] = true
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for p := 0; p < producers; p++ {
+		if len(delivered[p]) != len(accepted[p]) {
+			t.Errorf("producer %d: %d delivered batches, want exactly the %d accepted ones", p, len(delivered[p]), len(accepted[p]))
+			continue
+		}
+		for _, seq := range accepted[p] {
+			if !delivered[p][seq] {
+				t.Errorf("producer %d: accepted batch %d was not delivered", p, seq)
+			}
+		}
+		last := -1
+		for _, seq := range order[p] {
+			if seq <= last {
+				t.Errorf("producer %d: delivered sequence %d after %d, want increasing order", p, seq, last)
+				break
+			}
+			last = seq
+		}
+		for _, seq := range refused[p] {
+			if delivered[p][seq] {
+				t.Errorf("producer %d: refused batch %d was delivered", p, seq)
+			}
+		}
 	}
 }
 
