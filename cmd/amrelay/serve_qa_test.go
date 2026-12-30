@@ -542,10 +542,12 @@ telemetry:
 			t.Errorf("sample %q = %v, want a non-negative value", sample, v)
 		}
 	}
-	// The depth sample is back to 0 after the drain.
-	if v, ok := findMetricSample(body, `amrelay_queue_depth{target="billing"}`); !ok || v != 0 {
-		t.Errorf("queue depth sample = %v (found %v), want 0 after the drain", v, ok)
-	}
+	// The depth sample is back to 0 after the drain. The poll stream may still
+	// be producing (a later poll re-enqueues after `sent >= 2`), so a single
+	// scrape can read 1 transiently between Enqueue and the pop: wait for a 0
+	// reading instead of trusting one scrape.
+	waitMetricSample(t, telemetryURL+"/metrics",
+		`amrelay_queue_depth{target="billing"}`, func(v float64) bool { return v == 0 })
 	// The sent and dropped families carry no reason label.
 	if _, ok := findMetricSample(body, `amrelay_events_sent_total{reason="rejected",target="billing"}`); ok {
 		t.Error("the sent family carries a reason label, want none")
