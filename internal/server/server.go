@@ -3,7 +3,9 @@
 // The telemetry server (default :8081) serves Prometheus metrics, liveness
 // and readiness probes; later phases add status endpoints and the WEB UI.
 // The API server (default :8080) starts with an empty mux that later phases
-// populate with silence management and the Alertmanager facade. The servers
+// populate with silence management and the Alertmanager facade; an optional
+// Authenticate option puts every API route behind incoming authentication,
+// while the telemetry server stays unauthenticated by design. The servers
 // share nothing but the readiness callback and the metrics registry, so a
 // blocked or stopped API server never affects probes and metrics (FR-O3).
 package server
@@ -19,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -95,19 +98,27 @@ func (t *Telemetry) Shutdown(ctx context.Context) error { return t.server.Shutdo
 
 // APIOptions configures the main API server.
 type APIOptions struct {
-	Listen       string       // listen address, e.g. ":8080"
-	CertFile     string       // optional TLS certificate
-	KeyFile      string       // optional TLS key
-	ClientCAFile string       // optional client CA enabling mTLS
+	Listen       string // listen address, e.g. ":8080"
+	CertFile     string // optional TLS certificate
+	KeyFile      string // optional TLS key
+	ClientCAFile string // optional client CA enabling mTLS
+	// Authenticate wraps the API mux, so every route of this server sits
+	// behind it. nil serves without authentication. The telemetry server has
+	// no authentication by design and never gets a wrapper.
+	Authenticate func(http.Handler) http.Handler
 	Logger       *slog.Logger // receives server errors; nil uses slog.Default()
 }
 
-// API is the main HTTP server. Its mux starts empty and is exposed through
-// Handler for later phases (silence management, Alertmanager facade).
+// API is the main HTTP server. Routes are registered through Handle and
+// HandleFunc before Start; every route sits behind the optional
+// Authenticate middleware supplied in APIOptions.
 type API struct {
 	server   *http.Server
 	listener net.Listener
 	mux      *http.ServeMux
+	// registrationClosed forbids route registration once the server started
+	// or shut down: mutating a ServeMux while it serves is unsafe.
+	registrationClosed atomic.Bool
 }
 
 // NewAPI creates the API server and binds its listener. Start begins
@@ -126,8 +137,14 @@ func NewAPI(opts APIOptions) (*API, error) {
 	}
 
 	mux := http.NewServeMux()
+	// The middleware wraps the mux itself, so routes registered later through
+	// Handle and HandleFunc are already behind it.
+	handler := http.Handler(mux)
+	if opts.Authenticate != nil {
+		handler = opts.Authenticate(mux)
+	}
 	return &API{
-		server:   newHTTPServer(mux, opts.Logger),
+		server:   newHTTPServer(handler, opts.Logger),
 		listener: ln,
 		mux:      mux,
 	}, nil
@@ -135,17 +152,48 @@ func NewAPI(opts APIOptions) (*API, error) {
 
 // Start serves requests in a background goroutine.
 func (a *API) Start() {
+	a.registrationClosed.Store(true)
 	go func() { _ = a.server.Serve(a.listener) }() //nolint:gosec // ReadHeaderTimeout is set on the server
 }
 
 // Addr returns the bound listener address.
 func (a *API) Addr() net.Addr { return a.listener.Addr() }
 
-// Handler exposes the API mux for later phases.
+// Handler exposes the raw API mux: the registered routes without the
+// Authenticate wrapper the server itself applies. Route registration goes
+// through Handle and HandleFunc; Handler stays for tests and low-level
+// inspection.
 func (a *API) Handler() http.Handler { return a.mux }
 
-// Shutdown gracefully stops the API server.
-func (a *API) Shutdown(ctx context.Context) error { return a.server.Shutdown(ctx) }
+// Handle registers a route handler on the API mux. Routes must be registered
+// before Start: mutating a ServeMux while it serves is unsafe, so Handle
+// panics once the server started or shut down.
+func (a *API) Handle(pattern string, h http.Handler) {
+	a.requireOpen("Handle")
+	a.mux.Handle(pattern, h)
+}
+
+// HandleFunc registers a route handler function on the API mux under the
+// same before-Start rule as Handle.
+func (a *API) HandleFunc(pattern string, h http.HandlerFunc) {
+	a.requireOpen("HandleFunc")
+	a.mux.HandleFunc(pattern, h)
+}
+
+// requireOpen panics when route registration is closed. The message names the
+// rule: routes belong before Start.
+func (a *API) requireOpen(method string) {
+	if a.registrationClosed.Load() {
+		panic("amrelay: API." + method + " after Start: routes must be registered before Start, mutating a serving mux is unsafe")
+	}
+}
+
+// Shutdown gracefully stops the API server. Route registration stays closed
+// afterwards: a stopped server must not gain new routes either.
+func (a *API) Shutdown(ctx context.Context) error {
+	a.registrationClosed.Store(true)
+	return a.server.Shutdown(ctx)
+}
 
 // newHTTPServer builds the common http.Server for both listeners: bounded
 // header reads and idle timeouts, and server errors routed through the
