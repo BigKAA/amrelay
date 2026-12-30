@@ -329,8 +329,10 @@ func (d *Dispatcher) Enqueue(target string, batch []state.Event) bool {
 		return false
 	}
 	if w.depth > 0 && w.depth+len(batch) > w.queueSize {
-		w.dropped.Add(int64(len(batch)))
+		// Metric first, counter second: a reader that observes dropped>0
+		// must find the dropped sample already exposed.
 		w.metrics.addDropped(w.name, len(batch))
+		w.dropped.Add(int64(len(batch)))
 		// The drop streak mirrors the failure streak of the send path: the
 		// first drop of a streak logs at Warn, repeats at Debug, and one Info
 		// line closes the streak when the queue has room again.
@@ -533,8 +535,10 @@ func (w *targetWorker) recordSuccess(n int) {
 	w.lastSend = now
 	w.lastError = ""
 	w.mu.Unlock()
-	w.sent.Add(int64(n))
+	// Metric first, counter second: a reader that observes sent>0 must find
+	// the sent sample already exposed.
 	w.metrics.addSent(w.name, n)
+	w.sent.Add(int64(n))
 	if w.failStreak > 0 {
 		w.logger.Info("keep is back up", "target", w.name, "failures", w.failStreak)
 	}
@@ -588,8 +592,10 @@ func (w *targetWorker) rejectBatch(batch []state.Event, reason string) {
 // shutdownDropBatch drops the batch being retried when the shutdown budget
 // ended before it could be delivered.
 func (w *targetWorker) shutdownDropBatch(batch []state.Event) {
-	w.failed.Add(int64(len(batch)))
+	// Metric first, counter second: a reader that observes failed>0 must
+	// find the failed sample already exposed.
 	w.metrics.addFailed(w.name, ReasonShutdown, len(batch))
+	w.failed.Add(int64(len(batch)))
 	w.logger.Warn("event batch lost at shutdown", "target", w.name, "events", len(batch))
 }
 
@@ -609,8 +615,8 @@ func (w *targetWorker) drainAsShutdown() {
 	w.metrics.setQueueDepth(w.name, 0)
 	w.mu.Unlock()
 	if lost > 0 {
-		w.failed.Add(int64(lost))
 		w.metrics.addFailed(w.name, ReasonShutdown, lost)
+		w.failed.Add(int64(lost))
 		w.logger.Warn("events left in the queue at shutdown", "target", w.name, "events", lost)
 	}
 }
