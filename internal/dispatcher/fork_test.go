@@ -189,7 +189,10 @@ func TestForkConformanceSkippedList(t *testing.T) {
 // generic endpoint then validates that key against the field's declared
 // type, so the fixture must record raw_string_ok == true for it; otherwise
 // a label of that name would fail pydantic validation (422, the whole batch
-// is dropped) with no other test failing.
+// is dropped) with no other test failing. Because pydantic populates fields
+// by alias too, the test also pins that no dto_fields entry carries an
+// alias different from its name: an all-lowercase alias would open a
+// validation path neither suppression set covers.
 func TestForkReservedAttributesFollowModel(t *testing.T) {
 	t.Parallel()
 	doc := loadForkFixtures(t)
@@ -216,6 +219,19 @@ func TestForkReservedAttributesFollowModel(t *testing.T) {
 		if field.RawStringOK == nil || !*field.RawStringOK {
 			t.Fatalf("AlertDto field %q is reachable by a label key (all-lowercase name in neither suppression set) but the fixture records raw_string_ok = %s: a label of this name would reach the generic endpoint as a top-level key and fail pydantic validation (422, the whole batch is dropped). Add the field to the deliberate divergences in forkReservedAttributes or suppress it, then regenerate the fixtures",
 				field.Name, rawStringOKRendering(field))
+		}
+	}
+	// The generator records the alias of every field that sets one, but the
+	// derivation above and both suppression sets use attribute NAMES only:
+	// pydantic also populates fields by alias, so an all-lowercase alias
+	// would give a label with that name a second validation path into the
+	// model that neither set covers. Pin that no field carries an alias
+	// different from its name; a fork model change that adds one must be
+	// handled deliberately.
+	for _, field := range doc.DtoFields {
+		if field.Alias != "" && field.Alias != field.Name {
+			t.Fatalf("AlertDto field %q declares alias %q different from its name: pydantic populates fields by alias too, so an all-lowercase alias would open a validation path for a label of that name that neither suppression set (forkFixedLowercaseFields, forkReservedAttributes) covers. Add the field to the deliberate divergences in forkReservedAttributes or suppress it, then regenerate the fixtures",
+				field.Name, field.Alias)
 		}
 	}
 }
