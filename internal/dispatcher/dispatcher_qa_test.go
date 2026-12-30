@@ -399,6 +399,7 @@ func TestQABackoffCancellationPrompt(t *testing.T) {
 		},
 	})
 	d.Start()
+	t.Cleanup(cleanupShutdown(d))
 
 	if !d.Enqueue("billing", batch(state.StatusFiring, "fp-b1", "fp-b2")) {
 		t.Fatal("enqueue failed")
@@ -685,6 +686,7 @@ func TestQAConcurrencyInvariantWithShutdownInterleaved(t *testing.T) {
 		Backoff: func(int) time.Duration { return time.Millisecond },
 	})
 	d.Start()
+	t.Cleanup(cleanupShutdown(d))
 
 	var mu sync.Mutex
 	accepted := make(map[int][]int, producers) // producer -> accepted sequence numbers
@@ -736,15 +738,20 @@ func TestQAConcurrencyInvariantWithShutdownInterleaved(t *testing.T) {
 
 	mu.Lock()
 	acceptedEvents := 0
+	refusedBatches := 0
 	for p := 0; p < producers; p++ {
 		acceptedEvents += len(accepted[p]) * batchSize
-		refusedEvents := len(refused[p]) * batchSize
+		refusedBatches += len(refused[p])
 		t.Logf("producer %d: %d batches accepted, %d refused", p, len(accepted[p]), len(refused[p]))
-		if refusedEvents == 0 {
-			t.Errorf("producer %d: nothing refused, want the interleaved shutdown to refuse some batches", p)
-		}
 	}
 	mu.Unlock()
+	// The shutdown gate must have refused something, otherwise the refusal
+	// accounting below would be vacuous. Which producers are still enqueueing
+	// when the gate closes depends on the scheduler, so only the total is
+	// asserted: a slow machine may let a producer finish before the gate.
+	if refusedBatches == 0 {
+		t.Errorf("the interleaved shutdown refused no batch, want some producers to be refused")
+	}
 
 	s := findStatus(t, d.Statuses(), "billing")
 	if got := s.Sent + s.Failed + s.Dropped + s.QueueDepth; got != int64(acceptedEvents) {
