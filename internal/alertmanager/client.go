@@ -24,18 +24,18 @@ package alertmanager
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/BigKAA/amrelay/internal/httpx"
 )
 
 // ErrAllDown reports that no URL of the target answered successfully. It is
@@ -136,7 +136,7 @@ func New(opts Options) (*Client, error) {
 	if hasBasic && opts.Password == "" {
 		return nil, errors.New("alertmanager: username requires a password")
 	}
-	if hasBearer && !validHeaderValue(opts.BearerToken) {
+	if hasBearer && !httpx.ValidHeaderValue(opts.BearerToken) {
 		// The token goes into the Authorization header, so it must be a
 		// valid header value: the transport error for a bad one would quote
 		// the value in full. The token is not echoed here either.
@@ -153,7 +153,7 @@ func New(opts Options) (*Client, error) {
 			return nil, fmt.Errorf("alertmanager: invalid header name %q", name)
 		}
 		// The value is not echoed: header values are treated as secrets.
-		if !validHeaderValue(value) {
+		if !httpx.ValidHeaderValue(value) {
 			return nil, fmt.Errorf("alertmanager: header %q has an invalid value", name)
 		}
 		headerNames = append(headerNames, name)
@@ -168,34 +168,16 @@ func New(opts Options) (*Client, error) {
 		ServerName:         opts.ServerName,
 	}
 	if opts.CAFile != "" {
-		pool, err := loadCAPool(opts.CAFile)
+		pool, err := httpx.LoadCAPool(opts.CAFile)
 		if err != nil {
 			return nil, fmt.Errorf("alertmanager: %w", err)
 		}
 		tlsConfig.RootCAs = pool
 	}
 
-	transport := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
-		ForceAttemptHTTP2:   true,
-		TLSHandshakeTimeout: 10 * time.Second,
-		IdleConnTimeout:     90 * time.Second,
-		MaxIdleConnsPerHost: 2,
-		TLSClientConfig:     tlsConfig,
-	}
-
 	// One client for all URLs of the target; Timeout is the per request
 	// budget, Alertmanagers are polled in parallel with a shared context.
-	httpClient := &http.Client{
-		Transport: transport,
-		Timeout:   opts.Timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			// Never follow redirects: a redirect to a login page or a
-			// reverse proxy default must surface as an error, and the
-			// response body must not leak into it.
-			return http.ErrUseLastResponse
-		},
-	}
+	httpClient := httpx.NewClient(httpx.NewTransport(tlsConfig), opts.Timeout)
 
 	return &Client{
 		urls:        urls,
@@ -373,19 +355,6 @@ func unionAlerts(perURL [][]Alert) []Alert {
 	return merged
 }
 
-// loadCAPool reads a PEM file with root certificates.
-func loadCAPool(path string) (*x509.CertPool, error) {
-	data, err := os.ReadFile(path) // #nosec G304 -- path comes from operator configuration
-	if err != nil {
-		return nil, fmt.Errorf("ca_file: %w", err)
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(data) {
-		return nil, fmt.Errorf("ca_file %s contains no PEM certificate", path)
-	}
-	return pool, nil
-}
-
 // sanitizeURL renders a URL without its userinfo, for error messages.
 func sanitizeURL(u *url.URL) string {
 	clean := *u
@@ -408,21 +377,6 @@ func validHeaderName(name string) bool {
 				return false
 			}
 		}
-	}
-	return true
-}
-
-// validHeaderValue reports whether value is a valid HTTP header field value:
-// visible US-ASCII, space, tab and the opaque 0x80-0xFF range, no other
-// control characters (same rule as golang.org/x/net/httpguts, kept local to
-// avoid the extra dependency).
-func validHeaderValue(value string) bool {
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c == ' ' || c == '\t' || (c >= 0x21 && c <= 0x7e) || c >= 0x80 {
-			continue
-		}
-		return false
 	}
 	return true
 }

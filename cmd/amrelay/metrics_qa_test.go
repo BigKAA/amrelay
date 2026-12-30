@@ -14,19 +14,19 @@ import (
 )
 
 // TestServeMetricsTextFormat scrapes /metrics of a running serve and pins the
-// exposition bytes of the three poller metrics: exact HELP and TYPE lines,
-// the label order of the samples (labels sorted by name in the text format)
-// and the absence of any other amrelay_ family (the status counters are
-// deliberately not exposed as metrics in this phase).
+// exposition bytes of the poller and dispatcher metrics: exact HELP and TYPE
+// lines, the label order of the samples (labels sorted by name in the text
+// format) and the absence of any other amrelay_ family.
 func TestServeMetricsTextFormat(t *testing.T) {
 	ports := reservePorts(t, 2)
 	telemetryPort, apiPort := ports[0], ports[1]
 	am := newAlertmanagerStub(t, oneAlertJSON)
+	keepURL := newKeepStub(t)
 
 	path := writeTempConfig(t, `
 mode: classic
 keep:
-  url: https://keep.example.com
+  url: `+keepURL+`
   api_key: keep-secret-value
 targets:
   - name: billing
@@ -48,6 +48,7 @@ telemetry:
 	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
 	waitHealthy(t, telemetryURL+"/healthz")
 	waitMetricSample(t, telemetryURL+"/metrics", `amrelay_up{target="billing"}`, func(v float64) bool { return v == 1 })
+	waitMetricSample(t, telemetryURL+"/metrics", `amrelay_events_sent_total{target="billing"}`, func(v float64) bool { return v >= 1 })
 
 	body := fetchMetricsBody(t, telemetryURL+"/metrics")
 
@@ -55,11 +56,15 @@ telemetry:
 		"amrelay_poll_total":            "Polls of one target by outcome: success when every URL answered, partial when an HA cluster answered with failures, error when no URL answered.",
 		"amrelay_poll_duration_seconds": "Wall time of one poll of a target (all URLs).",
 		"amrelay_up":                    "1 when at least one URL of the target answered in the last poll, otherwise 0 (0 before the first poll).",
+		"amrelay_events_sent_total":     "Events delivered to Keep per target.",
+		"amrelay_queue_depth":           "Events currently queued per target.",
 	}
 	wantType := map[string]string{
 		"amrelay_poll_total":            "counter",
 		"amrelay_poll_duration_seconds": "histogram",
 		"amrelay_up":                    "gauge",
+		"amrelay_events_sent_total":     "counter",
+		"amrelay_queue_depth":           "gauge",
 	}
 
 	for name, help := range wantHelp {
@@ -78,6 +83,8 @@ telemetry:
 		`amrelay_poll_total{result="success",target="billing"}`,
 		`amrelay_poll_duration_seconds_count{target="billing"}`,
 		`amrelay_up{target="billing"} 1`,
+		`amrelay_events_sent_total{target="billing"}`,
+		`amrelay_queue_depth{target="billing"}`,
 	} {
 		found := false
 		for _, line := range strings.Split(body, "\n") {
@@ -93,6 +100,7 @@ telemetry:
 
 	// The closed set of amrelay_ families: histogram auxiliary series are
 	// part of amrelay_poll_duration_seconds; anything else is a phase leak.
+	// The failed and dropped counters appear only after the first loss.
 	allowed := map[string]bool{
 		"amrelay_poll_total":                   true,
 		"amrelay_poll_duration_seconds":        true,
@@ -100,6 +108,10 @@ telemetry:
 		"amrelay_poll_duration_seconds_sum":    true,
 		"amrelay_poll_duration_seconds_count":  true,
 		"amrelay_up":                           true,
+		"amrelay_events_sent_total":            true,
+		"amrelay_events_failed_total":          true,
+		"amrelay_events_dropped_total":         true,
+		"amrelay_queue_depth":                  true,
 	}
 	for _, line := range strings.Split(body, "\n") {
 		if !strings.HasPrefix(line, "amrelay_") {
@@ -110,7 +122,7 @@ telemetry:
 			name = line[:i]
 		}
 		if !allowed[name] {
-			t.Errorf("unexpected amrelay metric family %q in /metrics; this phase exposes exactly the three poller metrics", name)
+			t.Errorf("unexpected amrelay metric family %q in /metrics; this phase exposes exactly the poller and dispatcher metrics", name)
 		}
 	}
 

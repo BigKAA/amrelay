@@ -4,14 +4,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -161,10 +165,11 @@ func TestServeLifecycle(t *testing.T) {
 	ports := reservePorts(t, 2)
 	telemetryPort, apiPort := ports[0], ports[1]
 
+	keepURL := newKeepStub(t)
 	path := writeTempConfig(t, `
 mode: classic
 keep:
-  url: https://keep.example.com
+  url: `+keepURL+`
   api_key: keep-secret-value
 targets:
   - name: billing
@@ -278,10 +283,11 @@ func TestServeHelpGoesToInjectedWriter(t *testing.T) {
 func TestServeSecondSignalExits130(t *testing.T) {
 	ports := reservePorts(t, 2)
 	telemetryPort, apiPort := ports[0], ports[1]
+	keepURL := newKeepStub(t)
 	path := writeTempConfig(t, `
 mode: classic
 keep:
-  url: https://keep.example.com
+  url: `+keepURL+`
   api_key: k
 targets:
   - name: billing
@@ -351,10 +357,11 @@ func TestServeRealWiringExits130(t *testing.T) {
 func runOneRealSignalIteration(t *testing.T) {
 	ports := reservePorts(t, 2)
 	telemetryPort, apiPort := ports[0], ports[1]
+	keepURL := newKeepStub(t)
 	path := writeTempConfig(t, `
 mode: classic
 keep:
-  url: https://keep.example.com
+  url: `+keepURL+`
   api_key: k
 targets:
   - name: billing
@@ -413,10 +420,11 @@ telemetry:
 func TestServeSecondSignalFastExitLogsNoContextCanceled(t *testing.T) {
 	ports := reservePorts(t, 2)
 	telemetryPort, apiPort := ports[0], ports[1]
+	keepURL := newKeepStub(t)
 	path := writeTempConfig(t, `
 mode: classic
 keep:
-  url: https://keep.example.com
+  url: `+keepURL+`
   api_key: k
 targets:
   - name: billing
@@ -527,10 +535,11 @@ func TestSecondSignalArmsFastExitWhenContextCancelledToo(t *testing.T) {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			ports := reservePorts(t, 2)
 			telemetryPort, apiPort := ports[0], ports[1]
+			keepURL := newKeepStub(t)
 			path := writeTempConfig(t, `
 mode: classic
 keep:
-  url: https://keep.example.com
+  url: `+keepURL+`
   api_key: k
 targets:
   - name: billing
@@ -577,10 +586,11 @@ telemetry:
 func TestContextCancelledFirstLateSignalStopsGracefully(t *testing.T) {
 	ports := reservePorts(t, 2)
 	telemetryPort, apiPort := ports[0], ports[1]
+	keepURL := newKeepStub(t)
 	path := writeTempConfig(t, `
 mode: classic
 keep:
-  url: https://keep.example.com
+  url: `+keepURL+`
   api_key: k
 targets:
   - name: billing
@@ -625,6 +635,18 @@ telemetry:
 
 // oneAlertJSON is the response of the emulated Alertmanager: one active alert.
 const oneAlertJSON = `[{"labels":{"alertname":"TestAlert","instance":"web-1"},"annotations":{"summary":"s"},"startsAt":"2026-01-01T12:00:00Z","status":{"state":"active","silencedBy":[],"inhibitedBy":[]},"fingerprint":"fp-serve-1"}]`
+
+// newKeepStub serves 202 on every request. Serve tests that do not assert
+// the delivery itself point keep.url at it, so the dispatcher drains
+// instantly at shutdown instead of retrying an unreachable Keep.
+func newKeepStub(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
 
 // newAlertmanagerStub serves a fixed body on every request.
 func newAlertmanagerStub(t *testing.T, body string) *httptest.Server {
@@ -701,10 +723,11 @@ func TestServeRunsPollerAndExposesMetrics(t *testing.T) {
 	telemetryPort, apiPort := ports[0], ports[1]
 	am := newAlertmanagerStub(t, oneAlertJSON)
 
+	keepURL := newKeepStub(t)
 	path := writeTempConfig(t, `
 mode: classic
 keep:
-  url: https://keep.example.com
+  url: `+keepURL+`
   api_key: keep-secret-value
 targets:
   - name: billing
@@ -733,6 +756,9 @@ telemetry:
 	}
 	if v := waitMetricSample(t, telemetryURL+"/metrics", `amrelay_poll_duration_seconds_count{target="billing"}`, func(v float64) bool { return v >= 1 }); v < 1 {
 		t.Fatalf("amrelay_poll_duration_seconds_count = %v, want at least 1", v)
+	}
+	if v := waitMetricSample(t, telemetryURL+"/metrics", `amrelay_events_sent_total{target="billing"}`, func(v float64) bool { return v >= 1 }); v < 1 {
+		t.Fatalf("amrelay_events_sent_total = %v, want at least 1 delivered event", v)
 	}
 
 	cancel()
@@ -765,10 +791,11 @@ func TestServeStopsPromptlyWhenTargetHangs(t *testing.T) {
 	}))
 	t.Cleanup(hang.Close)
 
+	keepURL := newKeepStub(t)
 	path := writeTempConfig(t, `
 mode: classic
 keep:
-  url: https://keep.example.com
+  url: `+keepURL+`
   api_key: keep-secret-value
 targets:
   - name: billing
@@ -815,10 +842,11 @@ telemetry:
 func TestServePollerFailureExitsWithOne(t *testing.T) {
 	ports := reservePorts(t, 2)
 	telemetryPort, apiPort := ports[0], ports[1]
+	keepURL := newKeepStub(t)
 	path := writeTempConfig(t, `
 mode: classic
 keep:
-  url: https://keep.example.com
+  url: `+keepURL+`
   api_key: keep-secret-value
 targets:
   - name: billing
@@ -842,5 +870,309 @@ telemetry:
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("serve did not exit after the poller failure")
+	}
+}
+
+// keepEventRequest is one recorded event request of the Keep emulator.
+type keepEventRequest struct {
+	method string
+	path   string
+	query  url.Values
+	apiKey string
+	body   string
+}
+
+// TestServeDeliversEventsToKeep runs serve end to end against an httptest
+// Alertmanager and an httptest Keep: the first poll produces one firing
+// event that arrives as one POST to /alerts/event/prometheus with the API
+// key header, the alert disappearing produces a resolved event with endsAt
+// set, and the context stop exits 0.
+func TestServeDeliversEventsToKeep(t *testing.T) {
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
+
+	// The Alertmanager serves one alert on the first poll and an empty list
+	// afterwards, so the second batch resolves it (resolve_after: 1).
+	var amPolls atomic.Int64
+	am := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		body := oneAlertJSON
+		if amPolls.Add(1) > 1 {
+			body = "[]"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(am.Close)
+
+	// The Keep emulator records the event requests and answers 202.
+	var keepMu sync.Mutex
+	var keepRequests []keepEventRequest
+	keep := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		req := keepEventRequest{
+			method: r.Method,
+			path:   r.URL.Path,
+			query:  r.URL.Query(),
+			apiKey: r.Header.Get("X-API-KEY"),
+			body:   string(raw),
+		}
+		keepMu.Lock()
+		keepRequests = append(keepRequests, req)
+		keepMu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(keep.Close)
+
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: `+keep.URL+`
+  api_key: keep-secret-value
+targets:
+  - name: billing
+    urls: ["`+am.URL+`"]
+    poll_interval: 20ms
+resolve_after: 1
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() {
+		done <- dispatch(ctx, []string{"--config", path}, io.Discard, io.Discard)
+	}()
+	t.Cleanup(cancel)
+
+	telemetryURL := "http://127.0.0.1:" + strconv.Itoa(telemetryPort)
+	waitHealthy(t, telemetryURL+"/healthz")
+
+	// Two deliveries: the firing event of the first poll, then the resolved
+	// event once the alert disappears.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		keepMu.Lock()
+		n := len(keepRequests)
+		keepMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("keep received %d requests within 10s, want 2", n)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	keepMu.Lock()
+	first, second := keepRequests[0], keepRequests[1]
+	keepMu.Unlock()
+
+	if first.method != http.MethodPost {
+		t.Errorf("first request method = %s, want POST", first.method)
+	}
+	if first.path != "/alerts/event/prometheus" {
+		t.Errorf("first request path = %s, want /alerts/event/prometheus", first.path)
+	}
+	if first.apiKey != "keep-secret-value" {
+		t.Errorf("first request X-API-KEY = %q, want the configured key", first.apiKey)
+	}
+	if len(first.query) != 0 {
+		t.Errorf("first request query = %v, want none without a configured provider", first.query)
+	}
+
+	var firstPayload struct {
+		Version string `json:"version"`
+		Status  string `json:"status"`
+		Alerts  []struct {
+			Status      string `json:"status"`
+			Fingerprint string `json:"fingerprint"`
+		} `json:"alerts"`
+	}
+	if err := json.Unmarshal([]byte(first.body), &firstPayload); err != nil {
+		t.Fatalf("decode first payload: %v\nbody: %s", err, first.body)
+	}
+	if firstPayload.Version != "4" {
+		t.Errorf("first payload version = %q, want \"4\"", firstPayload.Version)
+	}
+	if firstPayload.Status != "firing" || len(firstPayload.Alerts) != 1 ||
+		firstPayload.Alerts[0].Status != "firing" || firstPayload.Alerts[0].Fingerprint != "fp-serve-1" {
+		t.Errorf("first payload = %+v, want the firing fp-serve-1 alert", firstPayload)
+	}
+
+	var secondPayload struct {
+		Status string `json:"status"`
+		Alerts []struct {
+			Status      string  `json:"status"`
+			Fingerprint string  `json:"fingerprint"`
+			EndsAt      *string `json:"endsAt"`
+		} `json:"alerts"`
+	}
+	if err := json.Unmarshal([]byte(second.body), &secondPayload); err != nil {
+		t.Fatalf("decode second payload: %v\nbody: %s", err, second.body)
+	}
+	if secondPayload.Status != "resolved" || len(secondPayload.Alerts) != 1 ||
+		secondPayload.Alerts[0].Status != "resolved" || secondPayload.Alerts[0].Fingerprint != "fp-serve-1" {
+		t.Errorf("second payload = %+v, want the resolved fp-serve-1 alert", secondPayload)
+	}
+	if secondPayload.Alerts[0].EndsAt == nil || *secondPayload.Alerts[0].EndsAt == "" {
+		t.Errorf("resolved alert endsAt = %v, want the detection time", secondPayload.Alerts[0].EndsAt)
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("serve exit code = %d, want 0", code)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("serve did not stop after context cancellation")
+	}
+}
+
+// A keep.ca_file that passes configuration validation (the file is readable)
+// but carries no PEM certificate fails the dispatcher constructor: serve
+// must unwind like a poller failure with exit code 1.
+func TestServeDispatcherFailureExitsWithOne(t *testing.T) {
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
+
+	caFile := filepath.Join(t.TempDir(), "ca.txt")
+	if err := os.WriteFile(caFile, []byte("not a certificate\n"), 0o600); err != nil {
+		t.Fatalf("write ca file: %v", err)
+	}
+
+	keepURL := newKeepStub(t)
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: `+keepURL+`
+  api_key: keep-secret-value
+  ca_file: `+caFile+`
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	done := make(chan int, 1)
+	go func() {
+		done <- dispatch(context.Background(), []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("serve exit code = %d, want 1 when the dispatcher cannot be built", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not exit after the dispatcher failure")
+	}
+}
+
+// An api.tls cert_file that is readable but is not a certificate passes
+// configuration validation and fails the API server constructor: serve must
+// shut the telemetry server down and exit with code 1.
+func TestServeAPICertFailureExitsWithOne(t *testing.T) {
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
+
+	junk := filepath.Join(t.TempDir(), "junk.pem")
+	if err := os.WriteFile(junk, []byte("not a certificate\n"), 0o600); err != nil {
+		t.Fatalf("write junk cert file: %v", err)
+	}
+
+	keepURL := newKeepStub(t)
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: `+keepURL+`
+  api_key: keep-secret-value
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+  tls:
+    cert_file: `+junk+`
+    key_file: `+junk+`
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	done := make(chan int, 1)
+	go func() {
+		done <- dispatch(context.Background(), []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("serve exit code = %d, want 1 when the API server cannot start", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not exit after the API server failure")
+	}
+}
+
+// A telemetry port occupied by another listener passes configuration
+// validation and fails the telemetry bind: serve must exit with code 1.
+func TestServeTelemetryBindFailureExitsWithOne(t *testing.T) {
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
+
+	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(telemetryPort))
+	if err != nil {
+		t.Fatalf("occupy the telemetry port: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	keepURL := newKeepStub(t)
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: `+keepURL+`
+  api_key: keep-secret-value
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	done := make(chan int, 1)
+	go func() {
+		done <- dispatch(context.Background(), []string{"--config", path}, io.Discard, io.Discard)
+	}()
+
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("serve exit code = %d, want 1 when the telemetry port is taken", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not exit after the telemetry bind failure")
+	}
+}
+
+// check-config -h is a help request: usage goes to the injected stdout and
+// the exit code is 0.
+func TestCheckConfigHelpGoesToInjectedWriter(t *testing.T) {
+	var out, errOut bytes.Buffer
+	code := dispatch(context.Background(), []string{"check-config", "-h"}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 for check-config -h", code)
+	}
+	if !strings.Contains(out.String(), "Usage") {
+		t.Errorf("check-config -h output %q does not show usage", out.String())
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("stderr = %q, want empty", errOut.String())
 	}
 }
