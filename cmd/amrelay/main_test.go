@@ -232,6 +232,25 @@ func waitHealthy(t *testing.T, url string) {
 	t.Fatalf("%s did not become healthy within 30s", url)
 }
 
+// parkConnection opens a TCP connection to addr and retries until the peer
+// accepts: the serve tests dial the API port right after the telemetry
+// health check, but the API server is started after telemetry and under
+// load a single dial can race its listener.
+func parkConnection(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			return conn
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("park connection to %s: %v", addr, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func assertStatus(t *testing.T, url string, want int) {
 	t.Helper()
 	client := &http.Client{Timeout: time.Second}
@@ -314,10 +333,7 @@ telemetry:
 	// Park an in-flight request on the API server so graceful shutdown has
 	// something to wait for: a request with incomplete headers stays active
 	// until ReadHeaderTimeout (5s) aborts it, well past the second signal.
-	parked, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(apiPort))
-	if err != nil {
-		t.Fatalf("park connection: %v", err)
-	}
+	parked := parkConnection(t, "127.0.0.1:"+strconv.Itoa(apiPort))
 	t.Cleanup(func() { _ = parked.Close() })
 	if _, err := parked.Write([]byte("GET / HTTP/1.1\r\nHost: amrelay-test\r\n")); err != nil {
 		t.Fatalf("send partial request: %v", err)
@@ -439,10 +455,7 @@ telemetry:
 
 	// Park an in-flight request so the graceful wait outlasts the second
 	// signal (ReadHeaderTimeout is 5s, the shutdown budget is 2s).
-	parked, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(apiPort))
-	if err != nil {
-		t.Fatalf("park connection: %v", err)
-	}
+	parked := parkConnection(t, "127.0.0.1:"+strconv.Itoa(apiPort))
 	t.Cleanup(func() { _ = parked.Close() })
 	if _, err := parked.Write([]byte("GET / HTTP/1.1\r\nHost: amrelay-test\r\n")); err != nil {
 		t.Fatalf("send partial request: %v", err)
@@ -518,10 +531,7 @@ telemetry:
 	// Park an in-flight request on the API server so api.Shutdown cannot
 	// finish before the fast exit cancels the shutdown context: only then
 	// do the warnings this test pins happen at all.
-	parked, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(apiPort))
-	if err != nil {
-		t.Fatalf("park connection: %v", err)
-	}
+	parked := parkConnection(t, "127.0.0.1:"+strconv.Itoa(apiPort))
 	t.Cleanup(func() { _ = parked.Close() })
 	if _, err := parked.Write([]byte("GET / HTTP/1.1\r\nHost: amrelay-test\r\n")); err != nil {
 		t.Fatalf("send partial request: %v", err)
