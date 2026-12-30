@@ -6,9 +6,11 @@
 package alertmanager
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -67,6 +69,22 @@ type Silence struct {
 	CreatedBy string        `json:"createdBy"`
 	Comment   string        `json:"comment"`
 	Status    SilenceStatus `json:"status"`
+}
+
+// The two silence paths of the Alertmanager API v2, appended to a base URL.
+const (
+	silencesAPIPath = "/api/v2/silences"
+	silenceAPIPath  = "/api/v2/silence"
+)
+
+// errInvalidSilenceID is returned when an id fails ValidSilenceID and never
+// enters a URL. The id itself is not echoed: it is caller input.
+var errInvalidSilenceID = errors.New("alertmanager: invalid silence id")
+
+// silenceResourcePath renders /api/v2/silence/{id}. The caller validated the
+// id, so it is a safe path segment.
+func silenceResourcePath(id string) string {
+	return silenceAPIPath + "/" + id
 }
 
 // ValidSilenceID reports whether id may be used as a URL path segment
@@ -132,4 +150,87 @@ func cleanMessage(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// Silences lists the silences of the target (GET /api/v2/silences). On an
+// HA cluster the first URL that answers wins: silences are cluster state
+// and this is a read, so the failover policy of single-request reads
+// applies (see the package comment).
+func (c *Client) Silences(ctx context.Context) ([]Silence, error) {
+	env, err := c.singleRequest(ctx, http.MethodGet, silencesAPIPath, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	var silences []Silence
+	if err := json.Unmarshal(env.body, &silences); err != nil {
+		return nil, fmt.Errorf("decode response body: %w", err)
+	}
+	return silences, nil
+}
+
+// GetSilence fetches one silence (GET /api/v2/silence/{id}). A 404 from
+// Alertmanager is reported as ErrNotFound, wrapped or bare: the id names a
+// resource, and not-found is a definitive answer about it, not an outage.
+func (c *Client) GetSilence(ctx context.Context, id string) (*Silence, error) {
+	if !ValidSilenceID(id) {
+		return nil, errInvalidSilenceID
+	}
+	env, err := c.singleRequest(ctx, http.MethodGet, silenceResourcePath(id), nil, "")
+	if err != nil {
+		if isNotFound(err) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	var silence Silence
+	if err := json.Unmarshal(env.body, &silence); err != nil {
+		return nil, fmt.Errorf("decode response body: %w", err)
+	}
+	return &silence, nil
+}
+
+// CreateSilence posts one silence (POST /api/v2/silences) and returns the
+// silenceID Alertmanager assigned. The write goes to exactly one URL: the
+// failover policy stops after a server received the request, so one
+// CreateSilence call can never hold two silences.
+func (c *Client) CreateSilence(ctx context.Context, post PostSilence) (string, error) {
+	body, err := json.Marshal(post)
+	if err != nil {
+		return "", fmt.Errorf("encode request body: %w", err)
+	}
+	env, err := c.singleRequest(ctx, http.MethodPost, silencesAPIPath, body, "application/json")
+	if err != nil {
+		return "", err
+	}
+	var accepted struct {
+		SilenceID string `json:"silenceID"`
+	}
+	if err := json.Unmarshal(env.body, &accepted); err != nil {
+		return "", fmt.Errorf("decode response body: %w", err)
+	}
+	if accepted.SilenceID == "" {
+		return "", errors.New("alertmanager: response carries no silenceID")
+	}
+	return accepted.SilenceID, nil
+}
+
+// DeleteSilence deletes one silence (DELETE /api/v2/silence/{id}). A 404
+// counts as success: the requested end state - no silence with this id - is
+// already reached, and a concurrent second deleter must not fail.
+func (c *Client) DeleteSilence(ctx context.Context, id string) error {
+	if !ValidSilenceID(id) {
+		return errInvalidSilenceID
+	}
+	_, err := c.singleRequest(ctx, http.MethodDelete, silenceResourcePath(id), nil, "")
+	if err != nil && isNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// isNotFound reports whether err is (or wraps) Alertmanager's 404 for the
+// requested resource.
+func isNotFound(err error) bool {
+	var ue *UpstreamError
+	return errors.As(err, &ue) && ue.StatusCode == http.StatusNotFound
 }
