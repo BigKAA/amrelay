@@ -240,7 +240,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	// startup. With keep.reconcile_enabled false the whole step is off and
 	// the poller gets no hook at all.
 	var reconcileHook func(ctx context.Context, target string, tracked func() map[string]struct{}, emit func([]state.Event))
-	if cfg.Keep.ReconcileEnabled != nil && *cfg.Keep.ReconcileEnabled {
+	if cfg.Keep.ReconcileOn() {
 		// The query client shares the connection settings of the event
 		// delivery; every reconciled target talks to the same Keep.
 		client, err := keep.New(keep.Options{

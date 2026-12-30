@@ -182,7 +182,7 @@ func New(opts Options) (*Reconciler, error) {
 		now = time.Now
 	}
 
-	globalEnabled := cfg.Keep.ReconcileEnabled == nil || *cfg.Keep.ReconcileEnabled
+	globalEnabled := cfg.Keep.ReconcileOn()
 	targets := make(map[string]*targetState, len(cfg.Targets))
 	order := make([]*targetState, 0, len(cfg.Targets))
 	reconciled := make([]string, 0, len(cfg.Targets))

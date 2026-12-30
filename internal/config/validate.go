@@ -108,11 +108,9 @@ func (c *Config) problems() []string {
 // needs (FR-R3): two targets on one keep.provider_id would make each
 // target's reconciliation see the other target's alerts as orphans and
 // resolve them, so a shared provider is rejected while reconciliation is
-// enabled. The ids are compared exactly. An unset keep.reconcile_enabled
-// means the default (enabled).
+// enabled. The ids are compared exactly.
 func (c *Config) reconcileProblems() []string {
-	enabled := c.Keep.ReconcileEnabled == nil || *c.Keep.ReconcileEnabled
-	if !enabled {
+	if !c.Keep.ReconcileOn() {
 		return nil
 	}
 	byProvider := map[string][]string{}

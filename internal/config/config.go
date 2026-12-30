@@ -117,6 +117,14 @@ func (k Keep) IsZero() bool {
 		k.ReconcileEnabled == nil && k.ReconcileInterval.IsZero()
 }
 
+// ReconcileOn reports whether reconciliation runs: keep.reconcile_enabled is
+// unset (the default is enabled) or set to true. It is the single definition
+// of the default-enabled semantics of the flag, so validation, the
+// reconciler and the wiring cannot drift apart.
+func (k Keep) ReconcileOn() bool {
+	return k.ReconcileEnabled == nil || *k.ReconcileEnabled
+}
+
 // Log configures structured logging.
 type Log struct {
 	Level  string `yaml:"level,omitempty"`  // debug | info | warn | error, default info
