@@ -275,3 +275,69 @@ func TestRawAlertResolutionUnchanged(t *testing.T) {
 		}
 	})
 }
+
+// TestCollapsedTwinsSurvivorIsSmallestKey pins the deterministic survivor
+// choice: three collapsed alerts, one absent twin resolving while two present
+// twins share the relayed fingerprint. Exactly one re-send goes out, and it
+// carries the present twin with the smallest key.
+func TestCollapsedTwinsSurvivorIsSmallestKey(t *testing.T) {
+	t.Parallel()
+	tr := newTestTracker(t, ModeClassic, 2)
+
+	a, b, c := collapsedTwin("fp-a", "am-a"), collapsedTwin("fp-b", "am-b"), collapsedTwin("fp-c", "am-c")
+	if got := tr.Apply(Poll{Time: at(1), Alerts: []alertmanager.Alert{c, a, b}}); len(got) != 3 {
+		t.Fatalf("first batch = %s, want three firing events", formatEvents(got))
+	}
+
+	// Poll 2: A is missing for the first time, B and C stay present.
+	present := []alertmanager.Alert{collapsedTwin("fp-c", "am-c"), collapsedTwin("fp-b", "am-b")}
+	if got := tr.Apply(Poll{Time: at(2), Alerts: present}); len(got) != 0 {
+		t.Fatalf("first missing poll emitted %s, want nothing", formatEvents(got))
+	}
+
+	// Poll 3: A resolves. The survivor is B ("fp-b" < "fp-c") whatever the
+	// poll order or the map iteration order.
+	present = []alertmanager.Alert{collapsedTwin("fp-c", "am-c"), collapsedTwin("fp-b", "am-b")}
+	got := tr.Apply(Poll{Time: at(3), Alerts: present})
+	want := []Event{{Status: StatusFiring, Alert: collapsedTwin("fp-b", "am-b"), DetectedAt: at(3)}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("smallest-key survivor batch\n got %s\nwant %s (exactly one re-send, keyed fp-b)", formatEvents(got), formatEvents(want))
+	}
+	if tr.Len() != 2 {
+		t.Fatalf("Len() = %d, want 2: the two present twins stay tracked", tr.Len())
+	}
+}
+
+// TestCollapsedTwinsTwoAbsentOneSurvivor pins two absent twins resolving in
+// one cycle against one present survivor: both absent entries go away, and
+// the survivor is re-sent exactly once, not once per resolved twin.
+func TestCollapsedTwinsTwoAbsentOneSurvivor(t *testing.T) {
+	t.Parallel()
+	tr := newTestTracker(t, ModeClassic, 2)
+
+	a, b, c := collapsedTwin("fp-a", "am-a"), collapsedTwin("fp-b", "am-b"), collapsedTwin("fp-c", "am-c")
+	if got := tr.Apply(Poll{Time: at(1), Alerts: []alertmanager.Alert{a, b, c}}); len(got) != 3 {
+		t.Fatalf("first batch = %s, want three firing events", formatEvents(got))
+	}
+
+	// Poll 2: A and B are missing for the first time, C stays present.
+	if got := tr.Apply(Poll{Time: at(2), Alerts: []alertmanager.Alert{collapsedTwin("fp-c", "am-c")}}); len(got) != 0 {
+		t.Fatalf("first missing poll emitted %s, want nothing", formatEvents(got))
+	}
+
+	// Poll 3: A and B resolve together.
+	got := tr.Apply(Poll{Time: at(3), Alerts: []alertmanager.Alert{collapsedTwin("fp-c", "am-c")}})
+	want := []Event{{Status: StatusFiring, Alert: collapsedTwin("fp-c", "am-c"), DetectedAt: at(3)}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("two absent twins batch\n got %s\nwant %s (exactly one re-send of the survivor)", formatEvents(got), formatEvents(want))
+	}
+	if tr.Len() != 1 {
+		t.Fatalf("Len() = %d, want 1: only the survivor stays tracked", tr.Len())
+	}
+	if _, _, ok := tr.Lookup("fp-a"); ok {
+		t.Fatal("fp-a is still tracked after resolving")
+	}
+	if _, _, ok := tr.Lookup("fp-b"); ok {
+		t.Fatal("fp-b is still tracked after resolving")
+	}
+}
