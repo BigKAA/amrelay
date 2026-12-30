@@ -10,9 +10,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -34,8 +36,19 @@ var conformanceDetectedAt = time.Date(2026, 3, 2, 8, 30, 0, 0, time.UTC)
 // fixtureDocument mirrors the JSON the generator writes.
 type fixtureDocument struct {
 	ForkCommit string         `json:"fork_commit"`
+	DtoFields  []fixtureField `json:"dto_fields"`
 	Cases      []fixtureCase  `json:"cases"`
 	Skipped    []fixtureShoot `json:"skipped"`
+}
+
+// fixtureField is one entry of the dto_fields section: an AlertDto attribute
+// name, its alias when the model sets one, and the default marker (null when
+// the runtime attribute can be None, so the fork's setattr loop overwrites
+// it).
+type fixtureField struct {
+	Name    string `json:"name"`
+	Alias   string `json:"alias,omitempty"`
+	Default any    `json:"default"`
 }
 
 type fixtureCase struct {
@@ -107,6 +120,12 @@ var forkUUIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-
 //     fixture payload or be silencedBy.
 //   - Every top-level label attribute present in the fixture output is
 //     compared against its lowercased input label value.
+//   - A fixture key that is one of the reserved attribute names
+//     (forkReservedAttributes: the AlertDto fields the fork never
+//     overwrites, plus the url and description_format divergences) is
+//     expected suppressed: amrelay emits neither the field nor the
+//     attribute, while the fixture may carry the fork's field value (the
+//     raw setattr result for the divergences).
 func TestForkConformance(t *testing.T) {
 	t.Parallel()
 	doc := loadForkFixtures(t)
@@ -147,6 +166,42 @@ func TestForkConformanceSkippedList(t *testing.T) {
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Errorf("skipped cases = %v, want %v: a fork update changed the formatter behavior", names, want)
 	}
+}
+
+// TestForkReservedAttributesFollowModel derives the reserved set from the
+// fixture document - every AlertDto attribute name whose default marker is
+// not null (the fork's setattr loop only skips attributes that cannot be
+// None) - plus the two documented divergences, url and description_format,
+// and requires the builder's set to equal the derivation exactly. A fork
+// model change therefore surfaces at the next fixture regeneration.
+func TestForkReservedAttributesFollowModel(t *testing.T) {
+	t.Parallel()
+	doc := loadForkFixtures(t)
+	if len(doc.DtoFields) == 0 {
+		t.Fatalf("fixture file carries no dto_fields section")
+	}
+	expected := make(map[string]bool, len(doc.DtoFields)+2)
+	for _, field := range doc.DtoFields {
+		if field.Default != nil {
+			expected[field.Name] = true
+		}
+	}
+	expected["url"] = true
+	expected["description_format"] = true
+	if !maps.Equal(forkReservedAttributes, expected) {
+		t.Fatalf("forkReservedAttributes drifted from the fork model:\n got %v\nwant %v\nregenerate the fixtures after a fork update",
+			sortedKeySet(forkReservedAttributes), sortedKeySet(expected))
+	}
+}
+
+// sortedKeySet renders a key set in sorted order for failure messages.
+func sortedKeySet(set map[string]bool) []string {
+	keys := make([]string, 0, len(set))
+	for key := range set {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // fixtureEvent turns one fixture webhook alert into a firing event the way
@@ -213,6 +268,15 @@ func compareFixtureDTO(t *testing.T, tc fixtureCase, got map[string]any) {
 	lowerLabels := lowerKeys(stringMap(tc.Input["labels"]))
 	for key := range tc.Output {
 		if fixedFixtureField(key) {
+			continue
+		}
+		if forkReservedAttributes[key] {
+			// The fork carries this reserved name only as its own field
+			// value (the raw setattr result for url and description_format);
+			// amrelay suppresses it, so null or absent is expected.
+			if gotValue, present := got[key]; present && gotValue != nil {
+				t.Errorf("%s: reserved attribute %q must stay suppressed, got %v", tc.Name, key, gotValue)
+			}
 			continue
 		}
 		labelValue, isLabel := lowerLabels[key]

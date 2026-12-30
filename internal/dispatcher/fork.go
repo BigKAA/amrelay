@@ -18,6 +18,12 @@ package dispatcher
 //     payload), the same rule BuildClassic applies.
 //   - payload carries startsAt, endsAt, generatorURL and (for suppressed
 //     events, FR-F4) silencedBy only.
+//   - A label named url or description_format: the fork's setattr loop
+//     writes the raw label value into these validated DTO fields and
+//     serializes it, while the generic endpoint parses the payload into
+//     AlertDto and rejects such a batch with 422 (AnyHttpUrl, the
+//     markdown/html restriction). amrelay emits neither the field nor the
+//     attribute (forkReservedAttributes).
 
 import (
 	"bytes"
@@ -58,40 +64,59 @@ var forkSeverityTable = map[string]string{
 	"low":      forkSeverityLow,
 }
 
-// forkReservedAttributes lists the LOWERCASE label names the fork formatter
-// never turns into top-level attributes: names the AlertDto already carries
-// as non-null fields, where getattr(alert_dto, label) is not None and the
-// formatter's setattr loop skips them. Every other label becomes a top-level
-// attribute (alertname, team, sourcelabels, message, generatorurl, ...).
+// forkReservedAttributes lists the AlertDto attribute names the fork
+// formatter never turns into top-level attributes: its setattr loop
+// (`getattr(alert_dto, label, None) is not None`) skips every name whose
+// runtime attribute cannot be None, which is exactly the set of model fields
+// with a non-null default in the fixture document's dto_fields section.
+// Python attribute lookup is case-sensitive and label keys are lowercased,
+// so only the declared attribute names match: lowercased forms like
+// lastreceived, sourcelabels, firingcounter or commentscount never do, and
+// the fork ADDS them as extras. url and description_format are the two
+// deliberate divergences (see the header): their model default is None, the
+// fork writes the raw label value into the validated fields through
+// setattr, and the generic endpoint would reject such a batch with 422.
+//
+// TestForkReservedAttributesFollowModel derives this set from the fixture
+// document and asserts the equality, so a fork model change surfaces at the
+// next fixture regeneration. Names that collide with a fixed DTO field of
+// this renderer are suppressed separately by forkFixedLowercaseFields.
 var forkReservedAttributes = map[string]bool{
-	// AlertDto fields that are never null in formatter output.
-	"id":                 true,
 	"name":               true,
 	"status":             true,
 	"severity":           true,
-	"lastreceived":       true,
-	"environment":        true,
+	"lastReceived":       true,
+	"firingCounter":      true,
+	"unresolvedCounter":  true,
+	"isFullDuplicate":    true,
+	"isPartialDuplicate": true,
 	"source":             true,
 	"labels":             true,
-	"annotations":        true,
-	"description":        true,
-	"payload":            true,
-	"fingerprint":        true,
-	"sourcelabels":       true,
-	"service":            true,
-	"value":              true,
-	"instance":           true,
-	"job":                true,
-	"isfullduplicate":    true,
-	"ispartialduplicate": true,
 	"pushed":             true,
 	"deleted":            true,
 	"dismissed":          true,
-	"isnoisy":            true,
-	"firingcounter":      true,
-	"unresolvedcounter":  true,
-	"commentscount":      true,
-	"enrichedfields":     true,
+	"isNoisy":            true,
+	"comments_count":     true,
+	"enriched_fields":    true,
+	// Deliberate divergences: the raw setattr value would poison the
+	// validated fields on the generic endpoint.
+	"url":                true,
+	"description_format": true,
+}
+
+// forkFixedLowercaseFields lists the fixed DTO field names this renderer
+// emits as all-lowercase JSON keys: a lowercased label with such a name
+// would duplicate the fixed JSON key. The fork skips the same labels,
+// because its runtime attribute is never None for them either - always-set
+// model fields (id and friends) or values the formatter and its validators
+// always provide (environment, service, annotations, payload, description,
+// fingerprint, value/instance/job). environment is additionally popped into
+// its DTO field before the extras are collected.
+var forkFixedLowercaseFields = map[string]bool{
+	"id": true, "name": true, "status": true, "severity": true,
+	"environment": true, "service": true, "source": true, "labels": true,
+	"annotations": true, "description": true, "payload": true,
+	"fingerprint": true, "value": true, "instance": true, "job": true,
 }
 
 // BuildFork renders the events of one poll cycle as a JSON array of
@@ -248,12 +273,14 @@ func forkPayloadOf(e state.Event) forkPayload {
 }
 
 // forkExtras collects the top-level label attributes the fork formatter
-// adds: every lowercase label except environment (popped) and the reserved
-// names the AlertDto already carries as non-null fields.
+// adds: every lowercase label except the fixed DTO field names (an extra
+// with such a name would duplicate the fixed JSON key) and the reserved
+// names the AlertDto already carries - plus the url and description_format
+// divergences (see forkReservedAttributes).
 func forkExtras(lower map[string]string) map[string]any {
 	var extra map[string]any
 	for k, v := range lower {
-		if k == "environment" || forkReservedAttributes[k] {
+		if forkFixedLowercaseFields[k] || forkReservedAttributes[k] {
 			continue
 		}
 		if extra == nil {

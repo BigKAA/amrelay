@@ -39,7 +39,6 @@ with the error text; they pin the incompatibility instead of hiding it.
 """
 
 import copy
-import datetime
 import json
 import os
 import subprocess
@@ -260,6 +259,58 @@ CASES = [
                            "summary": "small summary"}),
         [],
     ),
+    # Labels colliding with AlertDto attribute names after lowercasing, one
+    # key per case so the per-key expectation stays explicit. Python
+    # attribute lookup is case-sensitive: lastreceived and sourcelabels
+    # never match an attribute and the setattr loop adds them as extras,
+    # while comments_count and enriched_fields match attributes with a
+    # non-null default and are skipped. url and description_format match
+    # attributes with a None default: the fork writes the raw label value
+    # into the validated fields through setattr (amrelay suppresses them -
+    # the generic endpoint validates these fields and would reject the
+    # batch).
+    (
+        "label-collision-lastreceived",
+        alert(labels={"alertname": "CollisionLastReceived",
+                      "LastReceived": "qa-lastreceived-value"}),
+        [],
+    ),
+    (
+        "label-collision-sourcelabels",
+        alert(labels={"alertname": "CollisionSourceLabels",
+                      "SourceLabels": "qa-sourcelabels-value"}),
+        [],
+    ),
+    (
+        "label-collision-comments-count",
+        alert(labels={"alertname": "CollisionCommentsCount",
+                      "Comments_Count": "42"}),
+        [],
+    ),
+    (
+        "label-collision-url",
+        alert(labels={"alertname": "CollisionURL",
+                      "url": "qa-url-value"}),
+        [],
+    ),
+    (
+        "label-collision-comments-count-lowercase",
+        alert(labels={"alertname": "CollisionCommentsCountLower",
+                      "comments_count": "42"}),
+        [],
+    ),
+    (
+        "label-collision-enriched-fields",
+        alert(labels={"alertname": "CollisionEnrichedFields",
+                      "enriched_fields": "qa-enriched-value"}),
+        [],
+    ),
+    (
+        "label-collision-description-format",
+        alert(labels={"alertname": "CollisionDescriptionFormat",
+                      "description_format": "qa-format-value"}),
+        [],
+    ),
 ]
 
 
@@ -270,7 +321,66 @@ def serialize_dto(dto):
     return json.loads(dto.json(by_alias=True))  # pydantic v1
 
 
+def jsonable(value):
+    """Return a JSON-serializable rendering of a field default."""
+    try:
+        json.dumps(value)
+        return value
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def default_marker(default):
+    """Render a static default as a JSON-able marker: null for None."""
+    if default is None:
+        return None
+    return {"kind": type(default).__name__, "value": jsonable(default)}
+
+
+def field_entry(name, alias, default):
+    """One dto_fields entry: name, optional alias, default marker."""
+    entry = {"name": name}
+    if alias and alias != name:
+        entry["alias"] = alias
+    entry["default"] = default
+    return entry
+
+
+def dto_fields_section(alert_dto_cls):
+    """Describe every AlertDto model field for the Go reserved-set derivation.
+
+    Each entry carries the attribute name, the alias when the model sets one,
+    and the default rendered as a JSON-able marker: null when the runtime
+    attribute can be None (the fork's setattr loop overwrites it), and any
+    non-null marker when it cannot - {"kind": "always-set", "value": null}
+    for a field without a static default (required or default_factory) and
+    {"kind": <type name>, "value": <json-able>} otherwise.
+    """
+    model_fields = getattr(alert_dto_cls, "model_fields", None)
+    entries = []
+    if model_fields is not None:  # pydantic v2
+        from pydantic_core import PydanticUndefined  # imported lazily, v2 only
+
+        for name, info in model_fields.items():
+            default = info.default
+            if default is PydanticUndefined:
+                default = {"kind": "always-set", "value": None}
+            else:
+                default = default_marker(default)
+            entries.append(field_entry(name, info.alias, default))
+        return entries
+    # pydantic v1: the field dict is __fields__, aliases always materialize.
+    for name, field in alert_dto_cls.__fields__.items():
+        if field.required:
+            default = {"kind": "always-set", "value": None}
+        else:
+            default = default_marker(field.default)
+        entries.append(field_entry(name, field.alias, default))
+    return entries
+
+
 def main():
+    from keep.api.models.alert import AlertDto
     from keep.providers.prometheus_provider.prometheus_provider import (
         PrometheusProvider,
     )
@@ -303,10 +413,7 @@ def main():
 
     document = {
         "fork_commit": fork_commit(),
-        "generated_at": datetime.datetime.now(datetime.timezone.utc)
-        .isoformat()
-        .rsplit(".", 1)[0]
-        + "Z",
+        "dto_fields": dto_fields_section(AlertDto),
         "cases": cases,
         "skipped": skipped,
     }

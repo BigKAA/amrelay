@@ -70,15 +70,21 @@ func qaCollisionEvent(key, value string) state.Event {
 
 // TestQAForkReservedLabelKeysNeverCollide pins the collision behavior for
 // label keys that name DTO fields: a top-level label attribute must never
-// overwrite a computed field, and the reserved names must not appear among
-// the appended attributes. The fork formatter's setattr loop skips a label
-// whose attribute is already not None; for every key here the DTO attribute
-// is not None at that point, so amrelay matches the formatter.
+// overwrite a computed field, and a reserved or fixed-field name must not
+// appear among the appended attributes. The fork formatter's setattr loop
+// skips a label whose runtime attribute is not None; for every key here
+// that holds (always-set model fields, or values the formatter and its
+// validators always provide), so amrelay matches the formatter. Label keys
+// the fork DOES add as extras - lowercased forms like lastreceived or
+// sourcelabels that never match a camelCase attribute - are pinned by the
+// fixture collision cases (fork_test.go) instead.
 //
 // Recorded divergence (deliberate, pinned in its own subtest below): the
-// label "fingerprint" with NO fingerprint on the alert - the formatter would
-// setattr the None fingerprint attribute to the label value and serialize
-// it; amrelay keeps the field null and drops the attribute.
+// label "fingerprint" with NO fingerprint on the alert - the fork's
+// fingerprint validator computes a sha256 when the alert carries none, so
+// the fork skips the label and serializes the computed fingerprint into the
+// field; amrelay keeps the field null and drops the attribute. The label
+// handling matches; the field value deliberately does not.
 func TestQAForkReservedLabelKeysNeverCollide(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -93,13 +99,6 @@ func TestQAForkReservedLabelKeysNeverCollide(t *testing.T) {
 		{"severity", "qa-severity-value"},
 		{"source", "qa-source-value"},
 		{"fingerprint", "qa-fingerprint-value"},
-		// sourceLabels is the lowercased name of the camelCase DTO field:
-		// the formatter would setattr it as an extra attribute (getattr with
-		// the lowercase name finds nothing); amrelay treats it as reserved,
-		// matching the fixed sourceLabels field, and the divergence is
-		// accepted for this pathological label.
-		{"sourcelabels", "qa-sourcelabels-value"},
-		{"SourceLabels", "qa-mixedcase-sourcelabels-value"},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -149,11 +148,6 @@ func TestQAForkReservedLabelKeysNeverCollide(t *testing.T) {
 				if dto["fingerprint"] != "fp-collision-probe" {
 					t.Errorf("fingerprint = %v, want the alert fingerprint", dto["fingerprint"])
 				}
-			case "sourcelabels":
-				sourceLabels := stringMap(dto["sourceLabels"])
-				if sourceLabels["alertname"] != "CollisionProbe" || sourceLabels[tc.key] != tc.value {
-					t.Errorf("sourceLabels = %v, want the alert labels with the original-case key", sourceLabels)
-				}
 			case "payload":
 				payload, ok := dto["payload"].(map[string]any)
 				if !ok {
@@ -182,10 +176,11 @@ func TestQAForkReservedLabelKeysNeverCollide(t *testing.T) {
 			t.Errorf("the fingerprint label leaked into a top-level attribute: %v", extras)
 		}
 		if got := dto["fingerprint"]; got != nil {
-			// The formatter would setattr the None fingerprint to the label
-			// value and serialize it; amrelay keeps the field null. A fork
-			// change that starts to serialize the label must be noticed
-			// here.
+			// The fork's fingerprint validator computes a sha256 from the
+			// alert name when the alert carries none, so the fork serializes
+			// that computed value into the field; amrelay keeps the field
+			// null. A fork change that starts to serialize the label value
+			// here must be noticed.
 			t.Errorf("fingerprint = %v, want null without an alert fingerprint", got)
 		}
 	})
