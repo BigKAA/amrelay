@@ -15,7 +15,11 @@
 // machine, so the tracker compares content on the final label set and every
 // event carries the final labels, the relayed fingerprint and the source
 // labels as Alertmanager sent them. A target without configured labels skips
-// the merger entirely.
+// the merger entirely. Under the override policy two Alertmanager alerts can
+// collapse into one final label set and one relayed fingerprint; the tracker
+// keeps them apart by the source fingerprint and, when one of them
+// disappears, re-sends the survivor instead of emitting a resolved event for
+// the shared fingerprint (see the state package).
 //
 // FR-T3 guarantee: when every URL of a target is unreachable, the client
 // reports ErrAllDown and the poller does not touch the tracker and emits no
