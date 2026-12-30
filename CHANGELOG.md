@@ -9,16 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- N/A
-
-### Changed
-
-- N/A
-
-### Fixed
-
-- N/A
+- Configuration assembled from a YAML file, `AMRELAY_*` environment variables and
+  command-line flags (in that order of increasing precedence), with the `_FILE`
+  pattern for secrets, a separate `targets_file` and strict unknown-key rejection
+- `amrelay check-config` validates the configuration and prints the effective one
+  with every secret replaced by `<redacted>`
+- Two independent HTTP servers: the API server on `api.listen` (default `:8080`)
+  and the telemetry server on `telemetry.listen` (default `:8081`) with
+  `/metrics`, `/healthz` and `/readyz`
+- Structured JSON or text logging with secret redaction applied before
+  serialization
+- `amrelay version`; graceful shutdown within `shutdown_timeout`, a second
+  SIGINT/SIGTERM exits with code 130
+- Multi-arch Docker image (`linux/amd64`, `linux/arm64`) based on distroless
+  `static` with a non-root user
+- GitHub Actions CI (lint, race tests, multi-arch image build without
+  publication) and Makefile targets that run every Go task in Docker
 
 ### Security
 
-- N/A
+- URLs with embedded credentials are rejected, and validation messages mask
+  credentials that may appear in a URL
+- Log records redact every configured secret before serialization, including
+  JSON-escaped and overlapping values
