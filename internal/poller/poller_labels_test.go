@@ -7,6 +7,7 @@ package poller
 
 import (
 	"maps"
+	"strings"
 	"testing"
 	"time"
 
@@ -230,6 +231,32 @@ func TestOverrideCollapseSurvivorResendThroughPoller(t *testing.T) {
 		t.Errorf("second batch source fingerprint = %q, want fp-b", e.Alert.SourceFingerprint)
 	}
 	waitStatus(t, p, "billing", func(s Status) bool { return s.Firing == 1 })
+}
+
+// TestTargetLabelMergerErrorPrefixNotDoubled pins the error text of an
+// invalid conflict policy: NewMerger errors already start with "labels: ",
+// so the poller must return them unwrapped - the user must never see the
+// doubled "labels: labels:" prefix.
+func TestTargetLabelMergerErrorPrefixNotDoubled(t *testing.T) {
+	target := testTarget("billing", time.Minute, "https://am.example:9093")
+	target.LabelConflict = "bogus"
+	p, err := New(Options{Config: testConfig(state.ModeClassic, 2, target)})
+	if err == nil {
+		t.Fatal("New with an unknown conflict policy must fail")
+	}
+	if p != nil {
+		t.Fatal("a failed New must return a nil poller")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "labels: labels:") {
+		t.Errorf("error text doubles the labels prefix: %q", msg)
+	}
+	if !strings.Contains(msg, "labels: unknown conflict policy") {
+		t.Errorf("error text = %q, want the NewMerger message with its single labels prefix", msg)
+	}
+	if !strings.Contains(msg, `target "billing"`) {
+		t.Errorf("error text = %q, want the target name", msg)
+	}
 }
 
 // TestPerTargetLabelIsolation pins that the labels of one target never reach

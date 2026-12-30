@@ -219,7 +219,9 @@ func targetLabelMerger(t *config.Target, global map[string]string, logger *slog.
 	maps.Copy(merged, t.Labels)
 	merger, err := labels.NewMerger(labels.Config{Labels: merged, Conflict: t.LabelConflict}, logger)
 	if err != nil {
-		return nil, fmt.Errorf("labels: %w", err)
+		// NewMerger errors already start with the "labels: " prefix; wrapping
+		// would show the user a doubled "labels: labels:".
+		return nil, err
 	}
 	return merger, nil
 }

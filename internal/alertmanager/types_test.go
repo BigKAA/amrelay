@@ -48,17 +48,33 @@ func TestAlertKeyAfterDecoration(t *testing.T) {
 		}
 	})
 
-	t.Run("fallback still applies when both fingerprints are empty", func(t *testing.T) {
+	t.Run("fallback hashes the source labels when they are set", func(t *testing.T) {
 		t.Parallel()
 		hashOf := func(s string) string {
 			sum := sha256.Sum256([]byte(s))
 			return hex.EncodeToString(sum[:])
 		}
+		// A hand-made payload can carry source fields without fingerprints:
+		// the Alertmanager identity wins in that corner too, so the fallback
+		// hashes the source labels, not the final ones.
 		a := Alert{
 			Labels:            map[string]string{"alertname": "A", "team": "ops"},
 			SourceLabels:      map[string]string{"alertname": "A"},
 			SourceFingerprint: "",
 		}
+		want := hashOf("alertname=A")
+		if got := a.Key(); got != want {
+			t.Errorf("Key = %q, want the source label fallback %q", got, want)
+		}
+	})
+
+	t.Run("fallback hashes the final labels for a bare alert", func(t *testing.T) {
+		t.Parallel()
+		hashOf := func(s string) string {
+			sum := sha256.Sum256([]byte(s))
+			return hex.EncodeToString(sum[:])
+		}
+		a := Alert{Labels: map[string]string{"alertname": "A", "team": "ops"}}
 		want := hashOf("alertname=A" + keySeparator + "team=ops")
 		if got := a.Key(); got != want {
 			t.Errorf("Key = %q, want the label fallback %q", got, want)

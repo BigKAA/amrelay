@@ -14,12 +14,15 @@ import (
 // "\xff" so the source stays ASCII.
 //
 // The byte cannot forge a pair boundary, so the joined input is unambiguous:
-// 0xFF is never legal in UTF-8, and label names and values arrive as JSON
-// strings and are therefore valid UTF-8 (the decoder coerces invalid bytes
-// to U+FFFD), so no decoded value can contain the raw byte. Target names
-// ([a-z0-9_-] by config validation) and label names ([a-zA-Z0-9_]) are ASCII
-// only. Two different (target, labels) pairs can therefore never produce the
-// same input bytes.
+// every input string is valid UTF-8, and 0xFF is never legal in UTF-8, so no
+// input string can contain the raw byte. Alertmanager label names and values
+// come from JSON decoding, which coerces invalid bytes to U+FFFD; configured
+// label names and values come from YAML decoding, which accepts UTF-8
+// documents only. Target names and configured label names are additionally
+// ASCII by config validation; decoded Alertmanager label names carry no
+// ASCII restriction, but they are valid UTF-8 like every decoded string. Two
+// different (target, labels) pairs can therefore never produce the same
+// input bytes.
 //
 // The format must never change silently: Keep deduplicates alerts by this
 // value. The pinned literals in fingerprint_test.go are the compatibility

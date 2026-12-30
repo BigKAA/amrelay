@@ -310,6 +310,10 @@ func (t *Tracker) Len() int { return len(t.entries) }
 // the missing countdown. The silence API of a later phase calls it to fetch
 // the source labels of an alert by fingerprint when it builds the silence
 // matchers.
+//
+// Keys are Alert.Key() values, that is the source fingerprint for decorated
+// alerts; the silence flow of a later phase must look up by the DTO's
+// sourceFingerprint, never by the relayed fingerprint.
 func (t *Tracker) Lookup(key string) (alertmanager.Alert, string, bool) {
 	e, ok := t.entries[key]
 	if !ok {

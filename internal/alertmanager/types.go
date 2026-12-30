@@ -45,9 +45,12 @@ const keySeparator = "\xff"
 // Key returns the tracking key of the alert: the source fingerprint when the
 // alert has been decorated with configured labels, otherwise the Alertmanager
 // fingerprint, otherwise a fallback computed as the hex SHA-256 over the
-// sorted name=value label pairs joined with keySeparator. Callers never see
-// the fallback for real Alertmanager responses (they always carry a
-// fingerprint); it only keeps keys unique for hand-made or proxied payloads.
+// sorted name=value label pairs joined with keySeparator. The fallback hashes
+// the source labels when the source fields are set and both fingerprints are
+// empty (a hand-made payload): the Alertmanager identity wins in that corner
+// too. Callers never see the fallback for real Alertmanager responses (they
+// always carry a fingerprint); it only keeps keys unique for hand-made or
+// proxied payloads.
 //
 // The source fingerprint wins after decoration on purpose: with the override
 // conflict policy, two Alertmanager alerts that differ only in an overridden
@@ -61,8 +64,12 @@ func (a Alert) Key() string {
 	if a.Fingerprint != "" {
 		return a.Fingerprint
 	}
-	pairs := make([]string, 0, len(a.Labels))
-	for name, value := range a.Labels {
+	labels := a.Labels
+	if a.SourceLabels != nil {
+		labels = a.SourceLabels
+	}
+	pairs := make([]string, 0, len(labels))
+	for name, value := range labels {
 		pairs = append(pairs, name+"="+value)
 	}
 	sort.Strings(pairs)

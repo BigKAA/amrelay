@@ -7,7 +7,11 @@
 package poller
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"maps"
+	"sort"
 	"testing"
 	"time"
 
@@ -15,6 +19,84 @@ import (
 	"github.com/BigKAA/amrelay/internal/labels"
 	"github.com/BigKAA/amrelay/internal/state"
 )
+
+// documentedRelayedFingerprint computes the relayed fingerprint over the
+// documented bytes WITHOUT calling labels.Fingerprint: SHA-256 over the
+// target name and the sorted name=value pairs, every piece joined with the
+// single byte 0xFF. It is the independent oracle of the cross-target checks.
+func documentedRelayedFingerprint(target string, labelSet map[string]string) string {
+	pairs := make([]string, 0, len(labelSet))
+	for name, value := range labelSet {
+		pairs = append(pairs, name+"="+value)
+	}
+	sort.Strings(pairs)
+	var buf bytes.Buffer
+	buf.WriteString(target)
+	for _, pair := range pairs {
+		buf.WriteByte(0xff)
+		buf.WriteString(pair)
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	return hex.EncodeToString(sum[:])
+}
+
+// TestQARelayedFingerprintsDifferAcrossTargets pins the cross-target
+// inequality through the poller: two targets with the same configured labels
+// relay the same alert under different relayed fingerprints, so two targets
+// can never deduplicate each other away in Keep, and each fingerprint equals
+// the independent SHA-256 computation over the documented bytes (and the
+// labels.Fingerprint value over the same inputs).
+func TestQARelayedFingerprintsDifferAcrossTargets(t *testing.T) {
+	first := newStubAM(t)
+	first.setAlerts(mkAlert("fp-1"))
+	second := newStubAM(t)
+	second.setAlerts(mkAlert("fp-1"))
+	rec := &eventRecorder{}
+
+	t1 := testTarget("t-one", time.Minute, first.url())
+	t2 := testTarget("t-two", time.Minute, second.url())
+	cfg := testConfig(state.ModeClassic, 2, t1, t2)
+	cfg.Labels = map[string]string{"env": "prod"} // the same configured labels for both targets
+	p, err := New(Options{Config: cfg, Events: rec.callback})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	stop := runPoller(t, p)
+	defer stop()
+
+	batches := rec.waitBatches(t, 2)
+	wantFinal := map[string]string{"alertname": "HighErrorRate", "instance": "fp-1", "env": "prod"}
+	wantOne := documentedRelayedFingerprint("t-one", wantFinal)
+	wantTwo := documentedRelayedFingerprint("t-two", wantFinal)
+	if wantOne == wantTwo {
+		t.Fatalf("the documented bytes of t-one and t-two hash to the same value %s: the oracle itself is broken", wantOne)
+	}
+	if wantOne != labels.Fingerprint("t-one", wantFinal) || wantTwo != labels.Fingerprint("t-two", wantFinal) {
+		t.Fatalf("the documented byte format and labels.Fingerprint disagree: %s / %s vs %s / %s",
+			wantOne, wantTwo, labels.Fingerprint("t-one", wantFinal), labels.Fingerprint("t-two", wantFinal))
+	}
+
+	got := map[string]string{}
+	for _, b := range batches {
+		if len(b.events) != 1 {
+			t.Fatalf("batch from %s = %+v, want one event", b.target, b.events)
+		}
+		e := b.events[0]
+		if !maps.Equal(e.Alert.Labels, wantFinal) {
+			t.Errorf("labels of %s = %v, want %v", b.target, e.Alert.Labels, wantFinal)
+		}
+		got[b.target] = e.Alert.Fingerprint
+	}
+	if len(got) != 2 {
+		t.Fatalf("batches arrived from %v, want both targets", got)
+	}
+	if fp := got["t-one"]; fp != wantOne {
+		t.Errorf("relayed fingerprint of t-one = %s, want the independently computed %s", fp, wantOne)
+	}
+	if fp := got["t-two"]; fp != wantTwo {
+		t.Errorf("relayed fingerprint of t-two = %s, want the independently computed %s", fp, wantTwo)
+	}
+}
 
 // collidingAlert builds an alert whose team label collides with a configured
 // team label; every call returns fresh maps.

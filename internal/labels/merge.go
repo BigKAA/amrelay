@@ -9,7 +9,8 @@
 // poll result BEFORE the state machine, so the tracker compares content on
 // the final label set, and every event of the target - firing, suppressed
 // and resolved alike - carries the final labels, the relayed fingerprint and
-// the source fields.
+// the source fields. The Merger itself accepts any label map; the config
+// package validates the configured label names and values.
 //
 // Conflict logging: a conflict is a label name the alert already carries
 // with a different value. A persistent conflict must not flood the log with
@@ -95,7 +96,9 @@ func (m *Merger) Configured() bool { return len(m.names) > 0 }
 // The configured names are applied in sorted order. A name the alert does
 // not carry is added; a name with the same value changes nothing; a name
 // with a different value is a conflict and the policy decides: override
-// replaces the Alertmanager value, keep preserves it.
+// replaces the Alertmanager value, keep preserves it. Apply logs nothing: it
+// is the per-alert step, and conflicts are reported only by ApplyBatch,
+// which aggregates them per label name.
 //
 // The input maps are never mutated; the returned alert is a value copy with
 // a fresh Labels map. SourceLabels carries the untouched original label map
