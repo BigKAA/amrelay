@@ -5,10 +5,12 @@ package facade
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 
 	"github.com/BigKAA/amrelay/internal/alertmanager"
+	"github.com/BigKAA/amrelay/internal/audit"
 )
 
 // maxForwardBodyBytes caps the body of a forwarded POST. The provider's
@@ -24,7 +26,7 @@ func (h *Handler) alerts(w http.ResponseWriter, r *http.Request, target string) 
 		h.writeError(w, http.StatusNotFound, errorUnknownTarget, "")
 		return
 	}
-	h.copyForward(w, r, client, http.MethodGet, joinQuery(alertsUpstreamPath, r), nil, "")
+	_, _, _ = h.forwardAndCopy(w, r, client, http.MethodGet, joinQuery(alertsUpstreamPath, r), nil, "")
 }
 
 // silences forwards GET /am/{target}/api/v2/silences (the list) and
@@ -37,7 +39,7 @@ func (h *Handler) silences(w http.ResponseWriter, r *http.Request, target string
 	}
 	switch r.Method {
 	case http.MethodGet:
-		h.copyForward(w, r, client, http.MethodGet, joinQuery(silencesUpstreamPath, r), nil, "")
+		_, _, _ = h.forwardAndCopy(w, r, client, http.MethodGet, joinQuery(silencesUpstreamPath, r), nil, "")
 	case http.MethodPost:
 		body, ok := h.readBody(w, r)
 		if !ok {
@@ -47,7 +49,7 @@ func (h *Handler) silences(w http.ResponseWriter, r *http.Request, target string
 		if contentType == "" {
 			contentType = "application/json"
 		}
-		h.forwardCreate(w, r, client, body, contentType)
+		h.forwardCreate(w, r, target, client, body, contentType)
 	}
 }
 
@@ -67,10 +69,10 @@ func (h *Handler) silence(w http.ResponseWriter, r *http.Request, target string)
 	}
 	path := silenceUpstreamPath + "/" + id
 	if r.Method == http.MethodDelete {
-		h.forwardDelete(w, r, client, path)
+		h.forwardDelete(w, r, target, client, id, path)
 		return
 	}
-	h.copyForward(w, r, client, http.MethodGet, joinQuery(path, r), nil, "")
+	_, _, _ = h.forwardAndCopy(w, r, client, http.MethodGet, joinQuery(path, r), nil, "")
 }
 
 // status forwards GET /am/{target}/api/v2/status.
@@ -80,29 +82,87 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request, target string) 
 		h.writeError(w, http.StatusNotFound, errorUnknownTarget, "")
 		return
 	}
-	h.copyForward(w, r, client, http.MethodGet, joinQuery(statusUpstreamPath, r), nil, "")
+	_, _, _ = h.forwardAndCopy(w, r, client, http.MethodGet, joinQuery(statusUpstreamPath, r), nil, "")
 }
 
-// forwardCreate forwards one silence create; the audit record is added by
-// the facade's audit step.
-func (h *Handler) forwardCreate(w http.ResponseWriter, r *http.Request, client *alertmanager.Client, body []byte, contentType string) {
-	h.copyForward(w, r, client, http.MethodPost, silencesUpstreamPath, body, contentType)
+// forwardCreate forwards one silence create and audits the operation: the
+// request is already in memory (matchers, author, comment parsed best
+// effort) and the silence id comes from Alertmanager's answer.
+func (h *Handler) forwardCreate(w http.ResponseWriter, r *http.Request, target string, client *alertmanager.Client, body []byte, contentType string) {
+	info := parseCreateBody(body)
+	status, upstream, failure := h.forwardAndCopy(w, r, client, http.MethodPost, silencesUpstreamPath, body, contentType)
+
+	entry := audit.Entry{
+		Source:    audit.SourceFacade,
+		Event:     audit.EventCreated,
+		Target:    target,
+		Matchers:  info.Matchers,
+		CreatedBy: info.CreatedBy,
+		Comment:   info.Comment,
+		Subject:   requestSubject(r),
+		Remote:    r.RemoteAddr,
+	}
+	switch {
+	case failure != "":
+		entry.Result = "error: " + failure
+	case status >= 200 && status < 300:
+		entry.SilenceID = parseSilenceID(upstream)
+		entry.Result = audit.ResultCreated
+	default:
+		entry.Result = fmt.Sprintf("error: %d", status)
+	}
+	audit.Log(h.logger, entry)
 }
 
-// forwardDelete forwards one silence delete; the audit record is added by
-// the facade's audit step.
-func (h *Handler) forwardDelete(w http.ResponseWriter, r *http.Request, client *alertmanager.Client, path string) {
-	h.copyForward(w, r, client, http.MethodDelete, path, nil, "")
+// forwardDelete forwards one silence delete and audits the operation: the
+// silence is fetched first, best effort, so the record carries what was
+// deleted, and the already-absent case is detected through that prefetch.
+func (h *Handler) forwardDelete(w http.ResponseWriter, r *http.Request, target string, client *alertmanager.Client, id, path string) {
+	silence, prefetchErr := client.GetSilence(r.Context(), id)
+	alreadyAbsent := errors.Is(prefetchErr, alertmanager.ErrNotFound)
+	status, _, failure := h.forwardAndCopy(w, r, client, http.MethodDelete, path, nil, "")
+
+	entry := audit.Entry{
+		Source:    audit.SourceFacade,
+		Event:     audit.EventDeleted,
+		Target:    target,
+		Subject:   requestSubject(r),
+		Remote:    r.RemoteAddr,
+		SilenceID: id,
+	}
+	if silence != nil {
+		entry.Matchers = silence.Matchers
+		entry.CreatedBy = silence.CreatedBy
+		entry.Comment = silence.Comment
+	}
+	switch {
+	case failure != "":
+		entry.Result = "error: " + failure
+	case status == http.StatusNotFound:
+		// Alertmanager's 404 counts as success for the caller; in the audit
+		// it is its own outcome.
+		entry.Result = audit.ResultAlreadyAbsent
+	case status >= 200 && status < 300:
+		entry.Result = audit.ResultDeleted
+		if alreadyAbsent {
+			// Gone between the prefetch and the delete: same end state.
+			entry.Result = audit.ResultAlreadyAbsent
+		}
+	default:
+		entry.Result = fmt.Sprintf("error: %d", status)
+	}
+	audit.Log(h.logger, entry)
 }
 
-// copyForward performs the upstream request and copies the answer to the
+// forwardAndCopy performs the upstream request and copies the answer to the
 // caller: status, content type and body pass through byte-for-byte,
 // including Alertmanager's 4xx/5xx error bodies (Keep's provider carries
 // them into its own error texts). A transport failure or a redirect is not
-// an API answer: it answers 502 with the fixed unreachable text, and the
-// sanitized transport error is logged at Warn - never a header, never a
-// credential.
-func (h *Handler) copyForward(w http.ResponseWriter, r *http.Request, client *alertmanager.Client, method, pathAndQuery string, body []byte, contentType string) {
+// an API answer: it answers 502 with the fixed unreachable text, logs the
+// sanitized transport error at Warn, and reports failure to the caller so
+// an audit record can still be written. It returns the upstream status and
+// body of a passed-through answer, or failure = the sanitized error text.
+func (h *Handler) forwardAndCopy(w http.ResponseWriter, r *http.Request, client *alertmanager.Client, method, pathAndQuery string, body []byte, contentType string) (int, []byte, string) {
 	result, err := client.Forward(r.Context(), method, pathAndQuery, body, contentType)
 	var ue *alertmanager.UpstreamError
 	if err != nil && (!errors.As(err, &ue) || ue.StatusCode < http.StatusBadRequest || result == nil) {
@@ -113,13 +173,14 @@ func (h *Handler) copyForward(w http.ResponseWriter, r *http.Request, client *al
 			"error", err.Error(),
 		)
 		h.writeError(w, http.StatusBadGateway, errorUnreachable, "")
-		return
+		return 0, nil, err.Error()
 	}
 	if result.ContentType != "" {
 		w.Header().Set("Content-Type", result.ContentType)
 	}
 	w.WriteHeader(result.StatusCode)
 	_, _ = w.Write(result.Body)
+	return result.StatusCode, result.Body, ""
 }
 
 // readBody reads the body of a forwarded POST under the cap and answers 413

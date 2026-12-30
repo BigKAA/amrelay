@@ -239,8 +239,15 @@ func TestFacadeRouteTableForwardsRequests(t *testing.T) {
 	}
 	for _, want := range forwarded {
 		sent := hs.am.requests(want.method, want.path)
-		if len(sent) != 1 {
-			t.Errorf("upstream %s %s saw %d requests, want 1", want.method, want.path, len(sent))
+		// The audited delete prefetches the silence first, so the GET of
+		// /api/v2/silence/sil-42 is answered twice: once by its own route,
+		// once by the prefetch of the DELETE route.
+		wantCount := 1
+		if want.method == http.MethodGet && want.path == "/api/v2/silence/sil-42" {
+			wantCount = 2
+		}
+		if len(sent) != wantCount {
+			t.Errorf("upstream %s %s saw %d requests, want %d", want.method, want.path, len(sent), wantCount)
 			continue
 		}
 		if got := sent[0].query.Encode(); got != want.query {
