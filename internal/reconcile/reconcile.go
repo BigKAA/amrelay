@@ -294,11 +294,14 @@ func (r *Reconciler) run(ctx context.Context, st *targetState, tracked func() ma
 	logger := r.logger.With("target", st.name, "provider", st.providerID)
 
 	alerts, err := r.client.ActiveAlerts(ctx, st.providerID)
-	if ctx.Err() != nil {
-		// The run context ended while the query was in flight: this is
-		// shutdown, not a failed attempt. Record nothing - not even the
+	if ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
+		// The run context was CANCELLED while the query was in flight: this
+		// is shutdown, not a failed attempt. Record nothing - not even the
 		// attempt time - so the published status and the gating clock keep
-		// the last completed attempt.
+		// the last completed attempt. Any other context state is not
+		// shutdown: a run context whose deadline expired (or any other
+		// context error) falls through to the error branch below and is
+		// booked as a failed attempt.
 		logger.Debug("reconciliation aborted by shutdown")
 		return
 	}

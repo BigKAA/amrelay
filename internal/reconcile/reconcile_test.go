@@ -779,6 +779,50 @@ func TestShutdownMidQueryRecordsNothing(t *testing.T) {
 	}
 }
 
+// TestDeadlineRunContextIsErrorNotShutdown pins that only a CANCELLATION of
+// the run context is shutdown: a run context whose deadline expires during
+// the query is a failed attempt - ResultError, LastAttempt set, the error
+// metric bumped - so the retry gate applies like after any other failure.
+func TestDeadlineRunContextIsErrorNotShutdown(t *testing.T) {
+	t.Parallel()
+	// A Keep that answers only when its request context is done: the query
+	// ends through the expired run deadline, not through a server answer.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	reg := prometheus.NewPedanticRegistry()
+	r := newReconciler(t, mkCfg(10*time.Minute, true, mkTarget("billing", "prov-1")),
+		newKeepClientFor(t, srv.URL), reg, nil, nil) // client timeout 5s, above the run deadline
+
+	emit := &emitRecorder{}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	r.AfterPoll(ctx, "billing", newTrackedSpy("fp-1").tracked, emit.emit)
+
+	if n := emit.count(); n != 0 {
+		t.Fatalf("emitted %d batches, want none", n)
+	}
+	s := findStatus(t, r, "billing")
+	if s.Result != ResultError {
+		t.Fatalf("status = %+v, want an error result for an expired run deadline", s)
+	}
+	if !strings.Contains(s.Reason, "context deadline exceeded") {
+		t.Errorf("Reason = %q, want the deadline cause", s.Reason)
+	}
+	if s.LastAttempt.IsZero() {
+		t.Error("LastAttempt not recorded on the deadline hit")
+	}
+	if v := metricValue(t, reg, "billing", ResultError); v != 1 {
+		t.Errorf("metric error = %v, want 1", v)
+	}
+}
+
 // captureHandler records slog records so tests can assert the logs.
 type captureHandler struct {
 	mu      sync.Mutex
