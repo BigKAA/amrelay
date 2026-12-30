@@ -1,0 +1,68 @@
+// Alert types decoded from the Alertmanager API v2 alerts endpoint.
+package alertmanager
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"maps"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Alert is one entry of GET /api/v2/alerts. Fields amrelay does not need
+// (receivers, id, updatedAt) are ignored by the JSON decoder.
+type Alert struct {
+	Labels       map[string]string `json:"labels"`
+	Annotations  map[string]string `json:"annotations"`
+	StartsAt     time.Time         `json:"startsAt"`
+	EndsAt       time.Time         `json:"endsAt"`
+	GeneratorURL string            `json:"generatorURL"`
+	Fingerprint  string            `json:"fingerprint"`
+	Status       Status            `json:"status"`
+}
+
+// Status is the alert status block.
+type Status struct {
+	State       string   `json:"state"` // "active" or "suppressed"
+	SilencedBy  []string `json:"silencedBy"`
+	InhibitedBy []string `json:"inhibitedBy"`
+}
+
+// keySeparator joins label pairs for the fingerprint fallback. The byte 0xFF
+// cannot occur in a label name (Prometheus label names are [a-zA-Z0-9_]) nor
+// in a label value: values arrive as JSON strings and are therefore valid
+// UTF-8, and 0xFF is never legal in UTF-8. Joining with it is unambiguous.
+const keySeparator = "\xff"
+
+// Key returns the tracking key of the alert: the Alertmanager fingerprint
+// when it is set, otherwise a fallback computed as the hex SHA-256 over the
+// sorted name=value label pairs joined with keySeparator. Callers never see
+// the fallback for real Alertmanager responses (they always carry a
+// fingerprint); it only keeps keys unique for hand-made or proxied payloads.
+func (a Alert) Key() string {
+	if a.Fingerprint != "" {
+		return a.Fingerprint
+	}
+	pairs := make([]string, 0, len(a.Labels))
+	for name, value := range a.Labels {
+		pairs = append(pairs, name+"="+value)
+	}
+	sort.Strings(pairs)
+	sum := sha256.Sum256([]byte(strings.Join(pairs, keySeparator)))
+	return hex.EncodeToString(sum[:])
+}
+
+// SameContent reports whether two alerts carry the same payload: labels,
+// annotations, startsAt (compared with time.Time.Equal, so the same instant
+// in different time zones matches) and generatorURL.
+//
+// EndsAt, Status and Fingerprint are excluded on purpose: Alertmanager
+// rewrites endsAt on every send, and the status is handled as a separate
+// state transition (silenced or not), not as a content change.
+func (a Alert) SameContent(b Alert) bool {
+	return maps.Equal(a.Labels, b.Labels) &&
+		maps.Equal(a.Annotations, b.Annotations) &&
+		a.StartsAt.Equal(b.StartsAt) &&
+		a.GeneratorURL == b.GeneratorURL
+}
