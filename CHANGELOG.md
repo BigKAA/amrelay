@@ -14,6 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pattern for secrets, a separate `targets_file` and strict unknown-key rejection
 - `amrelay check-config` validates the configuration and prints the effective one
   with every secret replaced by `<redacted>`
+- Alertmanager API v2 client (`internal/alertmanager`) polling every URL of a
+  target in parallel with HA cluster union semantics: an alert counts as
+  present when at least one URL reports it, a silence reported by any URL wins
+  over the active variant, and a fully unreachable target yields `ErrAllDown`
+  with per-URL errors so alert states are kept instead of falsely resolved
+- Per-target authentication for the alerts poll (basic auth, bearer token,
+  custom headers that may deliberately override `Authorization`), TLS via
+  `ca_file`, `insecure_skip_verify` and `server_name`, the per request
+  `timeout` and the `filter` query parameter
 - Two independent HTTP servers: the API server on `api.listen` (default `:8080`)
   and the telemetry server on `telemetry.listen` (default `:8081`) with
   `/metrics`, `/healthz` and `/readyz`
