@@ -20,6 +20,13 @@ type Alert struct {
 	GeneratorURL string            `json:"generatorURL"`
 	Fingerprint  string            `json:"fingerprint"`
 	Status       Status            `json:"status"`
+
+	// SourceLabels and SourceFingerprint hold the labels and the fingerprint
+	// as Alertmanager sent them. The relay sets them when configured labels
+	// are applied to a target (package labels); they are never decoded from
+	// an Alertmanager response and never serialized into one.
+	SourceLabels      map[string]string `json:"-"`
+	SourceFingerprint string            `json:"-"`
 }
 
 // Status is the alert status block.
@@ -35,12 +42,22 @@ type Status struct {
 // UTF-8, and 0xFF is never legal in UTF-8. Joining with it is unambiguous.
 const keySeparator = "\xff"
 
-// Key returns the tracking key of the alert: the Alertmanager fingerprint
-// when it is set, otherwise a fallback computed as the hex SHA-256 over the
+// Key returns the tracking key of the alert: the source fingerprint when the
+// alert has been decorated with configured labels, otherwise the Alertmanager
+// fingerprint, otherwise a fallback computed as the hex SHA-256 over the
 // sorted name=value label pairs joined with keySeparator. Callers never see
 // the fallback for real Alertmanager responses (they always carry a
 // fingerprint); it only keeps keys unique for hand-made or proxied payloads.
+//
+// The source fingerprint wins after decoration on purpose: with the override
+// conflict policy, two Alertmanager alerts that differ only in an overridden
+// label collapse into the same final label set and the same relayed
+// fingerprint. The state tracker must still track them as two alerts,
+// otherwise their content changes would flip-flop every poll.
 func (a Alert) Key() string {
+	if a.SourceFingerprint != "" {
+		return a.SourceFingerprint
+	}
 	if a.Fingerprint != "" {
 		return a.Fingerprint
 	}
