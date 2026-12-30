@@ -1,12 +1,13 @@
 // Package keep implements the client for the centralized Keep instance:
-// one POST per alert batch to the /alerts/event/prometheus endpoint of the
-// classic alert ingestion API.
+// one POST per alert batch to one of the two alert ingestion endpoints.
 //
-// The payload is the Alertmanager webhook message; Keep formats every entry
-// of its alerts array, so one request carries one poll cycle (FR-P7). The
-// endpoint is addressed as POST {base}/alerts/event/prometheus with optional
-// provider_id and provider_name query parameters and the API key in the
-// X-API-KEY header (FR-C1).
+// Classic mode posts the Alertmanager webhook message to
+// {base}/alerts/event/prometheus; Keep formats every entry of its alerts
+// array, so one request carries one poll cycle (FR-P7, FR-C1). Fork mode
+// posts the Keep-native DTO list to {base}/alerts/event (FR-F1). Both
+// endpoints take optional provider_id and provider_name query parameters
+// (in fork mode the configuration requires provider_id) and the API key in
+// the X-API-KEY header.
 //
 // Error discipline mirrors the alertmanager client: a non-2xx answer becomes
 // an *HTTPError carrying only the status code, response bodies are never read
@@ -32,8 +33,13 @@ import (
 	"github.com/BigKAA/amrelay/internal/httpx"
 )
 
-// eventsPath is appended to the configured base URL.
-const eventsPath = "/alerts/event/prometheus"
+// The two event ingestion paths, appended to the configured base URL.
+const (
+	// classicEventsPath is the classic webhook ingestion endpoint.
+	classicEventsPath = "/alerts/event/prometheus"
+	// genericEventsPath is the generic DTO ingestion endpoint (fork mode).
+	genericEventsPath = "/alerts/event"
+)
 
 // drainBytes bounds how much of a response body is read so the connection
 // can return to the idle pool; the content itself is never inspected.
@@ -165,7 +171,22 @@ func New(opts Options) (*Client, error) {
 // A 2xx answer (Keep answers 202) counts as delivered; anything else returns
 // an error that classifies through Retryable.
 func (c *Client) SendPrometheusEvent(ctx context.Context, provider Provider, body []byte) error {
-	req, err := c.newEventRequest(ctx, provider, body)
+	return c.postEvent(ctx, provider, body, classicEventsPath)
+}
+
+// SendGenericEvent posts one Keep-native DTO payload to
+// POST {base}/alerts/event[?provider_id=..][&provider_name=..] (FR-F1).
+// Fork mode requires provider_id, enforced by the configuration validation;
+// here the query parameter is simply sent when set. The answer, error and
+// retry contracts are the same as for SendPrometheusEvent.
+func (c *Client) SendGenericEvent(ctx context.Context, provider Provider, body []byte) error {
+	return c.postEvent(ctx, provider, body, genericEventsPath)
+}
+
+// postEvent renders the request for one ingestion path and performs it with
+// the shared status handling.
+func (c *Client) postEvent(ctx context.Context, provider Provider, body []byte, path string) error {
+	req, err := c.newEventRequest(ctx, provider, body, path)
 	if err != nil {
 		return err
 	}
@@ -188,8 +209,8 @@ func (c *Client) SendPrometheusEvent(ctx context.Context, provider Provider, bod
 }
 
 // newEventRequest builds the POST request with the fixed headers.
-func (c *Client) newEventRequest(ctx context.Context, provider Provider, body []byte) (*http.Request, error) {
-	target, err := buildEventURL(c.baseURL, provider)
+func (c *Client) newEventRequest(ctx context.Context, provider Provider, body []byte, path string) (*http.Request, error) {
+	target, err := buildEventURL(c.baseURL, provider, path)
 	if err != nil {
 		return nil, err
 	}
@@ -206,16 +227,16 @@ func (c *Client) newEventRequest(ctx context.Context, provider Provider, body []
 	return req, nil
 }
 
-// buildEventURL renders <base>/alerts/event/prometheus, keeping a path prefix
-// of the base URL, plus the provider query parameters. The fingerprint query
-// parameter of the endpoint is deliberately not used: Keep deduplicates on
-// the fingerprint carried inside the payload.
-func buildEventURL(base string, provider Provider) (string, error) {
+// buildEventURL renders <base><path>, keeping a path prefix of the base URL,
+// plus the provider query parameters. The fingerprint query parameter of the
+// classic endpoint is deliberately not used: Keep deduplicates on the
+// fingerprint carried inside the payload.
+func buildEventURL(base string, provider Provider, path string) (string, error) {
 	u, err := url.Parse(base)
 	if err != nil {
 		return "", fmt.Errorf("keep: cannot parse url: %w", err)
 	}
-	u.Path = strings.TrimSuffix(u.Path, "/") + eventsPath
+	u.Path = strings.TrimSuffix(u.Path, "/") + path
 	q := u.Query()
 	if provider.ID != "" {
 		q.Set("provider_id", provider.ID)
