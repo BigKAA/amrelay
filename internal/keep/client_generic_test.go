@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -122,7 +121,7 @@ func TestSendGenericEventProviderQuery(t *testing.T) {
 				t.Errorf("provider_name = %q, want %q", got, tc.wantName)
 			}
 			if len(cap.query) != tc.wantKeys {
-				t.Errorf("query has %d parameters (%v), want %d", len(cap.query), url.Values(cap.query), tc.wantKeys)
+				t.Errorf("query has %d parameters (%v), want %d", len(cap.query), cap.query, tc.wantKeys)
 			}
 		})
 	}
