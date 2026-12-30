@@ -44,8 +44,10 @@ define remove_old
 endef
 
 # Common docker run flags
+# CURDIR (not PWD) is used so `make -C /path/to/repo` from another directory
+# still mounts the Makefile's directory into the container.
 DOCKER_RUN = docker run --rm \
-	-v $(PWD):/workspace \
+	-v $(CURDIR):/workspace \
 	-v $(GO_MOD_VOLUME):/go/pkg/mod \
 	-v $(GO_BUILD_VOLUME):/root/.cache/go-build \
 	-w /workspace \
@@ -84,7 +86,7 @@ test-coverage:
 lint:
 	$(call remove_old,lint)
 	docker run --rm --name $(CN)-lint \
-		-v $(PWD):/workspace \
+		-v $(CURDIR):/workspace \
 		-v $(LINT_CACHE_VOLUME):/root/.cache \
 		-w /workspace \
 		-e GOFLAGS=-buildvcs=false \
