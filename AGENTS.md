@@ -32,7 +32,7 @@ In ALL produced text - commit messages, PRs, comments, docs, code comments, Russ
 
 **CRITICAL**: Docker images must be built as multi-platform for `linux/amd64` and `linux/arm64` using buildx. The final image is based on distroless `static` and runs as a non-root user.
 
-- Local Docker is OrbStack. Run Docker containers strictly one at a time; the workstation is weak
+- Local Docker is OrbStack. Run Docker containers strictly one at a time; the workstation is weak. "One at a time" refers to build and test containers; the lightweight Alertmanager dependency container started by `make test-integration` is the only permitted companion, and the target removes it when the run finishes or fails
 - Use named volumes for caches so repeated runs are fast: `amrelay-go-mod:/go/pkg/mod` and `amrelay-go-build:/root/.cache/go-build` (the Makefile handles this)
 - All Go work goes through `make` targets that wrap `docker run`
 
@@ -44,6 +44,7 @@ make build          # go build ./... (in Docker)
 make vet            # go vet ./...
 make test           # go test -race -count=1 ./...
 make test-coverage  # tests with coverage report
+make test-integration  # integration test against a real Alertmanager container
 make lint           # golangci-lint (in Docker)
 make fmt            # goimports + gofmt (in Docker)
 make docker         # multi-arch image build into an OCI archive in tmp/; PUSH=1 to publish
