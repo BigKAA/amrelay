@@ -1,0 +1,1489 @@
+{
+  "fork_commit": "f0c5987b3b3f1252f15a1c9ae945ba0a957ddf6d",
+  "generated_at": "2026-12-30T13:37:33Z",
+  "cases": [
+    {
+      "name": "plain",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "2026-03-01T11:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-plainalert",
+        "labels": {
+          "alertname": "PlainAlert",
+          "instance": "web-1"
+        },
+        "annotations": {
+          "summary": "cpu above 90%"
+        }
+      },
+      "output": {
+        "id": "PlainAlert",
+        "name": "PlainAlert",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.440Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "cpu above 90%",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "PlainAlert",
+          "instance": "web-1"
+        },
+        "sourceLabels": {
+          "alertname": "PlainAlert",
+          "instance": "web-1"
+        },
+        "sourceFingerprint": "fp-plainalert",
+        "fingerprint": "fp-plainalert",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "2026-03-01T11:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "2026-03-01T11:00:00Z",
+        "annotations": {
+          "summary": "cpu above 90%"
+        },
+        "alertname": "PlainAlert",
+        "instance": "web-1",
+        "value": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "severity-critical-service",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=billing",
+        "fingerprint": "fp-billingdown",
+        "labels": {
+          "alertname": "BillingDown",
+          "severity": "critical",
+          "service": "billing"
+        },
+        "annotations": {
+          "summary": "billing is down"
+        }
+      },
+      "output": {
+        "id": "BillingDown",
+        "name": "BillingDown",
+        "status": "firing",
+        "severity": "critical",
+        "lastReceived": "2026-12-30T13:37:33.440Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": "billing",
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "billing is down",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "BillingDown",
+          "severity": "critical",
+          "service": "billing"
+        },
+        "sourceLabels": {
+          "alertname": "BillingDown",
+          "severity": "critical",
+          "service": "billing"
+        },
+        "sourceFingerprint": "fp-billingdown",
+        "fingerprint": "fp-billingdown",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=billing"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=billing",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {
+          "summary": "billing is down"
+        },
+        "alertname": "BillingDown",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "environment-production",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-envalert",
+        "labels": {
+          "alertname": "EnvAlert",
+          "environment": "production"
+        },
+        "annotations": {
+          "summary": "env alert"
+        }
+      },
+      "output": {
+        "id": "EnvAlert",
+        "name": "EnvAlert",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.440Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "production",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "env alert",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "EnvAlert"
+        },
+        "sourceLabels": {
+          "alertname": "EnvAlert",
+          "environment": "production"
+        },
+        "sourceFingerprint": "fp-envalert",
+        "fingerprint": "fp-envalert",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {
+          "summary": "env alert"
+        },
+        "alertname": "EnvAlert",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "annotations-all-kinds",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-annotated",
+        "labels": {
+          "alertname": "Annotated"
+        },
+        "annotations": {
+          "description": "full description text",
+          "summary": "short summary",
+          "runbook_url": "https://runbooks.example/annotated",
+          "team_note": "check the dashboards"
+        }
+      },
+      "output": {
+        "id": "Annotated",
+        "name": "Annotated",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.440Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "full description text",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "Annotated"
+        },
+        "sourceLabels": {
+          "alertname": "Annotated"
+        },
+        "sourceFingerprint": "fp-annotated",
+        "fingerprint": "fp-annotated",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {
+          "summary": "short summary",
+          "runbook_url": "https://runbooks.example/annotated",
+          "team_note": "check the dashboards"
+        },
+        "alertname": "Annotated",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "no-annotations",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "2026-03-01T12:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-naked",
+        "labels": {
+          "alertname": "Naked",
+          "instance": "host-1"
+        }
+      },
+      "output": {
+        "id": "Naked",
+        "name": "Naked",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.440Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "Naked",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "Naked",
+          "instance": "host-1"
+        },
+        "sourceLabels": {
+          "alertname": "Naked",
+          "instance": "host-1"
+        },
+        "sourceFingerprint": "fp-naked",
+        "fingerprint": "fp-naked",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "2026-03-01T12:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "2026-03-01T12:00:00Z",
+        "annotations": {},
+        "alertname": "Naked",
+        "instance": "host-1",
+        "value": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "receivers-and-extra",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-withextras",
+        "labels": {
+          "alertname": "WithExtras"
+        },
+        "annotations": {
+          "summary": "with extras"
+        },
+        "receivers": [
+          {
+            "name": "slack"
+          }
+        ],
+        "unknown_field": "surprise"
+      },
+      "output": {
+        "id": "WithExtras",
+        "name": "WithExtras",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.440Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "with extras",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "WithExtras"
+        },
+        "sourceLabels": {
+          "alertname": "WithExtras"
+        },
+        "sourceFingerprint": "fp-withextras",
+        "fingerprint": "fp-withextras",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+          "receivers": [
+            {
+              "name": "slack"
+            }
+          ],
+          "unknown_field": "surprise"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "unknown_field": "surprise",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "receivers": [
+          {
+            "name": "slack"
+          }
+        ],
+        "annotations": {
+          "summary": "with extras"
+        },
+        "alertname": "WithExtras",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "severity-warning",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-warnalert",
+        "labels": {
+          "alertname": "WarnAlert",
+          "severity": "warning"
+        }
+      },
+      "output": {
+        "id": "WarnAlert",
+        "name": "WarnAlert",
+        "status": "firing",
+        "severity": "warning",
+        "lastReceived": "2026-12-30T13:37:33.440Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "WarnAlert",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "WarnAlert",
+          "severity": "warning"
+        },
+        "sourceLabels": {
+          "alertname": "WarnAlert",
+          "severity": "warning"
+        },
+        "sourceFingerprint": "fp-warnalert",
+        "fingerprint": "fp-warnalert",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {},
+        "alertname": "WarnAlert",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "severity-info",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-infoalert",
+        "labels": {
+          "alertname": "InfoAlert",
+          "severity": "info"
+        }
+      },
+      "output": {
+        "id": "InfoAlert",
+        "name": "InfoAlert",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.441Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "InfoAlert",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "InfoAlert",
+          "severity": "info"
+        },
+        "sourceLabels": {
+          "alertname": "InfoAlert",
+          "severity": "info"
+        },
+        "sourceFingerprint": "fp-infoalert",
+        "fingerprint": "fp-infoalert",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {},
+        "alertname": "InfoAlert",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "severity-low",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-lowalert",
+        "labels": {
+          "alertname": "LowAlert",
+          "severity": "low"
+        }
+      },
+      "output": {
+        "id": "LowAlert",
+        "name": "LowAlert",
+        "status": "firing",
+        "severity": "low",
+        "lastReceived": "2026-12-30T13:37:33.441Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "LowAlert",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "LowAlert",
+          "severity": "low"
+        },
+        "sourceLabels": {
+          "alertname": "LowAlert",
+          "severity": "low"
+        },
+        "sourceFingerprint": "fp-lowalert",
+        "fingerprint": "fp-lowalert",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {},
+        "alertname": "LowAlert",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "severity-high",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-highalert",
+        "labels": {
+          "alertname": "HighAlert",
+          "severity": "high"
+        }
+      },
+      "output": {
+        "id": "HighAlert",
+        "name": "HighAlert",
+        "status": "firing",
+        "severity": "high",
+        "lastReceived": "2026-12-30T13:37:33.441Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "HighAlert",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "HighAlert",
+          "severity": "high"
+        },
+        "sourceLabels": {
+          "alertname": "HighAlert",
+          "severity": "high"
+        },
+        "sourceFingerprint": "fp-highalert",
+        "fingerprint": "fp-highalert",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {},
+        "alertname": "HighAlert",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "severity-error",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-erroralert",
+        "labels": {
+          "alertname": "ErrorAlert",
+          "severity": "error"
+        }
+      },
+      "output": {
+        "id": "ErrorAlert",
+        "name": "ErrorAlert",
+        "status": "firing",
+        "severity": "high",
+        "lastReceived": "2026-12-30T13:37:33.441Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "ErrorAlert",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "ErrorAlert",
+          "severity": "error"
+        },
+        "sourceLabels": {
+          "alertname": "ErrorAlert",
+          "severity": "error"
+        },
+        "sourceFingerprint": "fp-erroralert",
+        "fingerprint": "fp-erroralert",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {},
+        "alertname": "ErrorAlert",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "severity-unknown",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-unknownsevalert",
+        "labels": {
+          "alertname": "UnknownSevAlert",
+          "severity": "banana"
+        }
+      },
+      "output": {
+        "id": "UnknownSevAlert",
+        "name": "UnknownSevAlert",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.441Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "UnknownSevAlert",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "UnknownSevAlert",
+          "severity": "banana"
+        },
+        "sourceLabels": {
+          "alertname": "UnknownSevAlert",
+          "severity": "banana"
+        },
+        "sourceFingerprint": "fp-unknownsevalert",
+        "fingerprint": "fp-unknownsevalert",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {},
+        "alertname": "UnknownSevAlert",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "no-times",
+      "input": {
+        "labels": {
+          "alertname": "NoTimes"
+        },
+        "status": "firing",
+        "fingerprint": "fp-notimes"
+      },
+      "output": {
+        "id": "NoTimes",
+        "name": "NoTimes",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.441Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "NoTimes",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "NoTimes"
+        },
+        "sourceLabels": {
+          "alertname": "NoTimes"
+        },
+        "sourceFingerprint": "fp-notimes",
+        "fingerprint": "fp-notimes",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {},
+        "annotations": {},
+        "alertname": "NoTimes",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "starts-at-only",
+      "input": {
+        "labels": {
+          "alertname": "StartedOnly"
+        },
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "fingerprint": "fp-startedonly"
+      },
+      "output": {
+        "id": "StartedOnly",
+        "name": "StartedOnly",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.441Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "StartedOnly",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "StartedOnly"
+        },
+        "sourceLabels": {
+          "alertname": "StartedOnly"
+        },
+        "sourceFingerprint": "fp-startedonly",
+        "fingerprint": "fp-startedonly",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "annotations": {},
+        "alertname": "StartedOnly",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "generator-url-only",
+      "input": {
+        "labels": {
+          "alertname": "GeneratorOnly"
+        },
+        "status": "firing",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-generatoronly"
+      },
+      "output": {
+        "id": "GeneratorOnly",
+        "name": "GeneratorOnly",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.441Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "GeneratorOnly",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "GeneratorOnly"
+        },
+        "sourceLabels": {
+          "alertname": "GeneratorOnly"
+        },
+        "sourceFingerprint": "fp-generatoronly",
+        "fingerprint": "fp-generatoronly",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "annotations": {},
+        "alertname": "GeneratorOnly",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "mixed-case-labels",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-mixedcase",
+        "labels": {
+          "alertname": "MixedCase",
+          "Team": "platform",
+          "Instance": "host-7"
+        },
+        "annotations": {
+          "Summary": "capital summary"
+        }
+      },
+      "output": {
+        "id": "MixedCase",
+        "name": "MixedCase",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.441Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "MixedCase",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "MixedCase",
+          "team": "platform",
+          "instance": "host-7"
+        },
+        "sourceLabels": {
+          "alertname": "MixedCase",
+          "Team": "platform",
+          "Instance": "host-7"
+        },
+        "sourceFingerprint": "fp-mixedcase",
+        "fingerprint": "fp-mixedcase",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {
+          "summary": "capital summary"
+        },
+        "alertname": "MixedCase",
+        "team": "platform",
+        "instance": "host-7",
+        "value": "",
+        "job": ""
+      }
+    },
+    {
+      "name": "label-instance-job-service",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-commonlabels",
+        "labels": {
+          "alertname": "CommonLabels",
+          "instance": "i-1",
+          "job": "my-job",
+          "service": "svc-a"
+        }
+      },
+      "output": {
+        "id": "CommonLabels",
+        "name": "CommonLabels",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.442Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": "svc-a",
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "CommonLabels",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "CommonLabels",
+          "instance": "i-1",
+          "job": "my-job",
+          "service": "svc-a"
+        },
+        "sourceLabels": {
+          "alertname": "CommonLabels",
+          "instance": "i-1",
+          "job": "my-job",
+          "service": "svc-a"
+        },
+        "sourceFingerprint": "fp-commonlabels",
+        "fingerprint": "fp-commonlabels",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {},
+        "alertname": "CommonLabels",
+        "instance": "i-1",
+        "job": "my-job",
+        "value": ""
+      }
+    },
+    {
+      "name": "no-alertname",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-x",
+        "labels": {
+          "severity": "info"
+        }
+      },
+      "output": {
+        "id": "6e739e09-d13a-4d6c-9fa1-23a8fa652806",
+        "name": "6e739e09-d13a-4d6c-9fa1-23a8fa652806",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.442Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "6e739e09-d13a-4d6c-9fa1-23a8fa652806",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "severity": "info"
+        },
+        "sourceLabels": {
+          "severity": "info"
+        },
+        "sourceFingerprint": "fp-x",
+        "fingerprint": "fp-x",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {},
+        "value": "",
+        "instance": "",
+        "job": ""
+      },
+      "nondeterministic": [
+        "id",
+        "name",
+        "description"
+      ]
+    },
+    {
+      "name": "capital-description",
+      "input": {
+        "status": "firing",
+        "startsAt": "2026-03-01T10:00:00Z",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "fingerprint": "fp-capitaldesc",
+        "labels": {
+          "alertname": "CapitalDesc"
+        },
+        "annotations": {
+          "Description": "capital description",
+          "summary": "small summary"
+        }
+      },
+      "output": {
+        "id": "CapitalDesc",
+        "name": "CapitalDesc",
+        "status": "firing",
+        "severity": "info",
+        "lastReceived": "2026-12-30T13:37:33.442Z",
+        "firingStartTime": null,
+        "firingStartTimeSinceLastResolved": null,
+        "firingCounter": 0,
+        "unresolvedCounter": 0,
+        "environment": "unknown",
+        "isFullDuplicate": false,
+        "isPartialDuplicate": false,
+        "duplicateReason": null,
+        "service": null,
+        "source": [
+          "prometheus"
+        ],
+        "apiKeyRef": null,
+        "message": null,
+        "description": "small summary",
+        "description_format": null,
+        "pushed": false,
+        "event_id": null,
+        "url": null,
+        "imageUrl": null,
+        "labels": {
+          "alertname": "CapitalDesc"
+        },
+        "sourceLabels": {
+          "alertname": "CapitalDesc"
+        },
+        "sourceFingerprint": "fp-capitaldesc",
+        "fingerprint": "fp-capitaldesc",
+        "deleted": false,
+        "dismissUntil": null,
+        "dismissed": false,
+        "assignee": null,
+        "providerId": null,
+        "providerType": null,
+        "note": null,
+        "startedAt": null,
+        "isNoisy": false,
+        "comments_count": 0,
+        "enriched_fields": [],
+        "incident": null,
+        "payload": {
+          "startsAt": "2026-03-01T10:00:00Z",
+          "endsAt": "0001-01-01T00:00:00Z",
+          "generatorURL": "http://am.example:9093/graph?g0.expr=alert"
+        },
+        "startsAt": "2026-03-01T10:00:00Z",
+        "generatorURL": "http://am.example:9093/graph?g0.expr=alert",
+        "endsAt": "0001-01-01T00:00:00Z",
+        "annotations": {
+          "description": "capital description",
+          "summary": "small summary"
+        },
+        "alertname": "CapitalDesc",
+        "value": "",
+        "instance": "",
+        "job": ""
+      }
+    }
+  ],
+  "skipped": [
+    {
+      "name": "id-uuid",
+      "error": "TypeError: keep.api.models.alert.AlertDto() got multiple values for keyword argument 'id'"
+    }
+  ]
+}
