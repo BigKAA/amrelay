@@ -214,17 +214,21 @@ func defaultNewSender(cfg *config.Config, userAgent string) func(_ config.Target
 // 60s. attempt 1 is the first retry, right after the initial attempt failed.
 func defaultBackoff(attempt int) time.Duration {
 	const (
-		base        = time.Second
-		maxBackoff  = 60 * time.Second
-		maxShift    = 6 // 1<<6 = 64s already exceeds the cap
+		base       = time.Second
+		maxBackoff = 60 * time.Second
+		maxSteps   = 6 // 64s already exceeds the cap
 	)
 	if attempt < 1 {
 		return base
 	}
-	if attempt > maxShift {
-		return maxBackoff
+	steps := attempt - 1
+	if steps > maxSteps {
+		steps = maxSteps
 	}
-	d := base << uint(attempt-1)
+	d := base
+	for i := 0; i < steps; i++ {
+		d *= 2
+	}
 	if d > maxBackoff {
 		return maxBackoff
 	}
@@ -270,9 +274,9 @@ func (d *Dispatcher) Enqueue(target string, batch []state.Event) bool {
 		d.logger.Debug("events batch for an unknown target", "target", target, "events", len(batch))
 		return false
 	}
-	if d.stopping.Load() {
-		return false
-	}
+	// The stopping flag is checked under the worker mutex, the same mutex
+	// Shutdown sets it under, so the check and the push are atomic against
+	// the stop: a batch is never accepted into a queue nobody will drain.
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.stopping {
@@ -300,8 +304,12 @@ func (d *Dispatcher) Enqueue(target string, batch []state.Event) bool {
 func (d *Dispatcher) Shutdown(ctx context.Context) error {
 	d.stopping.Store(true)
 	if !d.started.Load() {
-		// The workers never ran: drain the queues synchronously.
+		// The workers never ran: mark every worker stopping and drain the
+		// queues synchronously.
 		for _, w := range d.order {
+			w.mu.Lock()
+			w.stopping = true
+			w.mu.Unlock()
 			w.drainAsShutdown()
 		}
 		return ctx.Err()
@@ -513,8 +521,11 @@ func (w *targetWorker) shutdownDropBatch(batch []state.Event) {
 func (w *targetWorker) drainAsShutdown() {
 	w.mu.Lock()
 	lost := 0
-	for w.queue.len() > 0 {
+	for {
 		batch := w.queue.pop()
+		if batch == nil {
+			break
+		}
 		lost += len(batch)
 	}
 	w.depth = 0

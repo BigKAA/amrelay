@@ -380,4 +380,3 @@ func validHeaderName(name string) bool {
 	}
 	return true
 }
-

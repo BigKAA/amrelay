@@ -1036,3 +1036,134 @@ func TestNoGoroutineLeak(t *testing.T) {
 	}
 	t.Fatalf("goroutines did not settle: %d at start, %d after shutdown", before, runtime.NumGoroutine())
 }
+
+// TestBuildErrorRejectsBatch checks that a payload the builder cannot render
+// is treated as a permanent rejection: the batch is counted as failed with
+// reason rejected and the queue continues.
+func TestBuildErrorRejectsBatch(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig("http://keep.example:8080", 10, "billing")
+	sender := &funcSender{}
+	d, logs := newDispatcher(t, Options{
+		Config: cfg,
+		Build: func([]state.Event) ([]byte, error) {
+			return nil, errors.New("render exploded")
+		},
+		NewSender: func(_ config.Target) (Sender, error) {
+			return sender, nil
+		},
+	})
+	d.Start()
+	t.Cleanup(cleanupShutdown(d))
+
+	if !d.Enqueue("billing", batch(state.StatusFiring, "fp-1", "fp-2")) {
+		t.Fatal("enqueue failed")
+	}
+	if !d.Enqueue("billing", batch(state.StatusFiring, "fp-3")) {
+		t.Fatal("enqueue batch 2 failed")
+	}
+
+	waitForStatus(t, d, "billing", func(s Status) bool { return s.Failed == 3 })
+	if len(sender.recorded()) != 0 {
+		t.Errorf("send calls = %d, want 0: nothing was sent", len(sender.recorded()))
+	}
+	if logs.count(slog.LevelError, "event batch rejected") != 2 {
+		t.Errorf("rejection error logs = %d, want 2", logs.count(slog.LevelError, "event batch rejected"))
+	}
+}
+
+// TestStartIsIdempotent checks that a second Start call does not launch
+// duplicate workers.
+func TestStartIsIdempotent(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig("http://keep.example:8080", 10, "billing")
+	sender := &funcSender{}
+	d, _ := newDispatcher(t, Options{
+		Config: cfg,
+		NewSender: func(_ config.Target) (Sender, error) {
+			return sender, nil
+		},
+	})
+	d.Start()
+	d.Start()
+	t.Cleanup(cleanupShutdown(d))
+
+	if !d.Enqueue("billing", batch(state.StatusFiring, "fp-1")) {
+		t.Fatal("enqueue failed")
+	}
+	waitForStatus(t, d, "billing", func(s Status) bool { return s.Sent == 1 })
+	if len(sender.recorded()) != 1 {
+		t.Errorf("send calls = %d, want exactly 1 without duplicate workers", len(sender.recorded()))
+	}
+}
+
+// TestMetricsRollbackMidRegistration checks that when a metric name is
+// already taken midway, the collectors registered by the call are removed
+// again and the registry stays clean.
+func TestMetricsRollbackMidRegistration(t *testing.T) {
+	t.Parallel()
+	reg := prometheus.NewRegistry()
+	// Take only the second metric name: the first collector registers, the
+	// second fails, and both must be rolled back.
+	conflict := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: MetricEventsFailedTotal,
+		Help: "a conflicting collector",
+	}, []string{"target", "reason"})
+	reg.MustRegister(conflict)
+
+	cfg := testConfig("http://keep.example:8080", 10, "billing")
+	sender := &funcSender{}
+	_, err := New(Options{Config: cfg, Registry: reg, NewSender: func(_ config.Target) (Sender, error) {
+		return sender, nil
+	}})
+	if err == nil || !strings.Contains(err.Error(), "cannot register metrics") {
+		t.Fatalf("New err = %v, want a registration error", err)
+	}
+
+	families, gatherErr := reg.Gather()
+	if gatherErr != nil {
+		t.Fatalf("gather: %v", gatherErr)
+	}
+	for _, mf := range families {
+		if mf.GetName() == MetricEventsSentTotal {
+			t.Errorf("%s is still registered after the rollback", MetricEventsSentTotal)
+		}
+	}
+}
+
+// TestDroppedAndShutdownMetricsExposed checks the dropped counter and the
+// shutdown reason on the registry: the overflow drop and the synchronous
+// shutdown loss of a never-started dispatcher.
+func TestDroppedAndShutdownMetricsExposed(t *testing.T) {
+	t.Parallel()
+	reg := prometheus.NewRegistry()
+	cfg := testConfig("http://keep.example:8080", 2, "billing")
+	sender := &funcSender{}
+	d, _ := newDispatcher(t, Options{
+		Config:   cfg,
+		Registry: reg,
+		NewSender: func(_ config.Target) (Sender, error) {
+			return sender, nil
+		},
+	})
+
+	if !d.Enqueue("billing", batch(state.StatusFiring, "fp-1", "fp-2")) {
+		t.Fatal("enqueue batch 1 failed")
+	}
+	if d.Enqueue("billing", batch(state.StatusFiring, "fp-3")) {
+		t.Error("overflow batch was accepted, want dropped")
+	}
+	if err := d.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	if v, ok := sampleValue(t, reg, MetricEventsDroppedTotal, map[string]string{"target": "billing"}); !ok || v != 1 {
+		t.Errorf("dropped sample = %v (found %v), want 1", v, ok)
+	}
+	if v, ok := sampleValue(t, reg, MetricEventsFailedTotal, map[string]string{"target": "billing", "reason": ReasonShutdown}); !ok || v != 2 {
+		t.Errorf("failed{shutdown} sample = %v (found %v), want 2", v, ok)
+	}
+	if v, ok := sampleValue(t, reg, MetricQueueDepth, map[string]string{"target": "billing"}); !ok || v != 0 {
+		t.Errorf("queue depth sample = %v (found %v), want 0 after the drain", v, ok)
+	}
+}
