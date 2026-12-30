@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -344,12 +345,20 @@ telemetry:
 // Right before every re-sent SIGINT the done channel is checked without
 // blocking: once the serve goroutine has finished, dispatch no longer
 // registers a signal handler, and a further SIGINT would take the default
-// action - killing the whole test binary. The deadline is evaluated right
-// after the 2s tick, so the effective wait can overshoot the documented
-// 10s by up to 2s before the test fails: the ceiling only has to catch a
-// serve that never exits.
+// action - killing the whole test binary. That re-check cannot close the
+// window completely: the serve goroutine can still exit between the check
+// and the syscall.Kill, leaving a stray SIGINT with no registered handler.
+// So the helper registers a test-owned signal sink for its duration: Go
+// delivers a signal to every registered channel, so the serve goroutine
+// keeps receiving its signals while a stray one lands harmlessly in the
+// sink. The deadline is evaluated right after the 2s tick, so the effective
+// wait can overshoot the documented 10s by up to 2s before the test fails:
+// the ceiling only has to catch a serve that never exits.
 func waitForFastExit130(t *testing.T, done chan int) {
 	t.Helper()
+	sink := make(chan os.Signal, 4)
+	signal.Notify(sink, syscall.SIGINT)
+	t.Cleanup(func() { signal.Stop(sink) })
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		select {
