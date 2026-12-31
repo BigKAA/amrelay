@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/BigKAA/amrelay/internal/server"
 	"github.com/BigKAA/amrelay/internal/silences"
 	"github.com/BigKAA/amrelay/internal/state"
+	"github.com/BigKAA/amrelay/internal/status"
 )
 
 // The build stamps, overridden at build time with
@@ -139,6 +141,14 @@ func checkConfig(args []string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return renderRedactedConfig(cfg)
+}
+
+// renderRedactedConfig renders the effective configuration as YAML with
+// every secret replaced by <redacted> and every *_file path visible. Both
+// check-config and the /api/v1/status/config endpoint serve this exact
+// text, so the two surfaces cannot drift apart (section 7).
+func renderRedactedConfig(cfg *config.Config) (string, error) {
 	data, err := yaml.Marshal(cfg.Redacted())
 	if err != nil {
 		return "", fmt.Errorf("render redacted configuration: %w", err)
@@ -165,13 +175,16 @@ func loadValidatedConfig(args []string) (*config.Config, error) {
 // established, then the API server, then the event dispatcher, then the
 // replica coordinator and the per-target poller whose Events callback feeds
 // the dispatcher (the coordinator hands every owned target to the poller
-// through the Acquired hook). On an interruption signal readiness turns
-// false at once, the poller stops first (its requests are cancelled through
-// the poller context; its work is what the coordinator's ownership guards),
-// the coordinator context is cancelled in parallel with the dispatcher
-// drain (in k8s mode that cancellation releases the Leases, FR-H5), the
-// dispatcher drains its queues within shutdown_timeout, the API server
-// shuts down within the same budget, and telemetry stops last.
+// through the Acquired hook). The status collector is built before
+// telemetry and bound to the working components once they all exist, so the
+// status endpoints answer from the first second (FR-O3). On an interruption
+// signal readiness turns false at once, the poller stops first (its
+// requests are cancelled through the poller context; its work is what the
+// coordinator's ownership guards), the coordinator context is cancelled in
+// parallel with the dispatcher drain (in k8s mode that cancellation
+// releases the Leases, FR-H5), the dispatcher drains its queues within
+// shutdown_timeout, the API server shuts down within the same budget, and
+// telemetry stops last.
 func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdout, stderr io.Writer) int {
 	cfg, err := loadValidatedConfig(args)
 	if err != nil {
@@ -185,6 +198,26 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 
 	logger := logging.New(cfg.Log.Level, cfg.Log.Format, cfg.SecretValues())
 	slog.SetDefault(logger)
+
+	// The status collector feeds the status endpoints and the status
+	// gauges on /metrics (FR-O1, FR-O4). It is built before the telemetry
+	// server and receives the working components later through Attach:
+	// until then the endpoints answer zero targets and a Keep connection
+	// in state unknown, which is what a scrape during startup must see.
+	collector := status.New(time.Now(), status.Build{
+		Version:   version,
+		Commit:    commit,
+		BuildDate: buildDate,
+		GoVersion: runtime.Version(),
+	})
+	// The effective configuration is rendered once, with every secret
+	// replaced by <redacted> and every *_file path visible (section 7);
+	// /api/v1/status/config serves this exact text.
+	configYAML, err := renderRedactedConfig(cfg)
+	if err != nil {
+		logger.Error("cannot render the redacted configuration", "error", err)
+		return 1
+	}
 
 	// The authenticator guards every route of the main API server; the
 	// telemetry server stays unauthenticated by design. Construction cannot
@@ -223,13 +256,16 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	ready := func() bool { return started.Load() && coordinationReady.Load() }
 
 	// Telemetry first: constructed and started before anything else, it is
-	// the dependency-free server (FR-O3).
+	// the dependency-free server (FR-O3). The status collector binds late
+	// through Attach, so the endpoints answer from the very first second.
 	telemetry, err := server.NewTelemetry(server.TelemetryOptions{
-		Listen:   cfg.Telemetry.Listen,
-		Ready:    ready,
-		CertFile: cfg.Telemetry.TLS.CertFile,
-		KeyFile:  cfg.Telemetry.TLS.KeyFile,
-		Logger:   logger,
+		Listen:     cfg.Telemetry.Listen,
+		Ready:      ready,
+		CertFile:   cfg.Telemetry.TLS.CertFile,
+		KeyFile:    cfg.Telemetry.TLS.KeyFile,
+		Logger:     logger,
+		Collector:  collector,
+		ConfigYAML: configYAML,
 	})
 	if err != nil {
 		logger.Error("cannot start telemetry server", "error", err)
@@ -317,6 +353,9 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	// the poller gets no hook at all.
 	var reconcileHook func(ctx context.Context, target string, tracked func() map[string]struct{}, emit func([]state.Event))
 	var acquireHook func(target string)
+	// reconcilerSource stays nil when the step is switched off: the status
+	// collector then reports every target as disabled with the reason.
+	var reconcilerSource status.ReconcileSource
 	if cfg.Keep.ReconcileOn() {
 		rec, err := reconcile.New(reconcile.Options{
 			Config:   cfg,
@@ -328,6 +367,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 			return failStart("cannot start reconciler", err)
 		}
 		reconcileHook = rec.AfterPoll
+		reconcilerSource = rec
 		// The reconciliation runs at start (FR-R1) also under coordination:
 		// the OnAcquired hook forces the step on the first successful poll
 		// of every new ownership session, so a target that moved here from
@@ -384,6 +424,21 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	if err != nil {
 		return failStart("cannot start coordinator", err)
 	}
+
+	// Everything the status endpoints report exists now: bind the sources.
+	// The call happens BEFORE api.Start, so the first scrape after the
+	// servers come up already sees the real target list (FR-O3).
+	collector.Attach(status.Sources{
+		Targets:    targetNames(cfg),
+		Poller:     p,
+		Dispatcher: d,
+		Reconciler: reconcilerSource,
+		KeepURL:    cfg.Keep.URL,
+		Mode:       cfg.Mode,
+		Coordination: func() (coordination.Info, bool) {
+			return coordinator.Describe(), coordinator.Ready()
+		},
+	})
 
 	// Fork mode adds the silence management API and the Alertmanager facade
 	// to the API server (FR-S6, FR-S8): classic mode registers none of
@@ -557,4 +612,14 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 
 	logger.Info("amrelay stopped")
 	return 0
+}
+
+// targetNames lists the configured target names in configuration order;
+// the status collector keeps this order in every snapshot.
+func targetNames(cfg *config.Config) []string {
+	names := make([]string, len(cfg.Targets))
+	for i, t := range cfg.Targets {
+		names[i] = t.Name
+	}
+	return names
 }
