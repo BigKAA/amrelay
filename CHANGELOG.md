@@ -357,3 +357,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (1 MiB for the facade, 64 KiB for the Silence API) and must arrive within
   30 s; audit and access logs never carry headers, secrets or the upstream
   query string
+- Configuration validation problems never echo a raw URL: every URL a
+  problem reports passes through the credential mask, including the
+  wrong-shape case `admin:secret@host` where `url.Parse` reports no
+  userinfo, so a password in a miswritten URL cannot reach stderr
