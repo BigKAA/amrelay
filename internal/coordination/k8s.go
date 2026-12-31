@@ -56,7 +56,8 @@
 // structured logger; installKlogBridge redirects klog into slog for the
 // whole process. The elector's own transitions are reported by the
 // coordinator itself at the levels the operator expects ("target acquired"
-// at Info, "target lost" at Warn).
+// at Info, "target lost" at Warn, and the deliberate release of a graceful
+// shutdown as "target released" at Info).
 package coordination
 
 import (
@@ -123,6 +124,14 @@ type k8sCoordinator struct {
 	connected atomic.Bool
 	ownedMu   sync.Mutex
 	owned     map[string]bool // every configured target, false until an elector grants it
+	// runCtx is the context of the running Run, remembered for the elector
+	// callbacks: OnStoppedLeading fires on every elector exit, and the
+	// callback must tell a graceful shutdown (the run context cancelled, the
+	// Lease released on purpose) from a real loss. Run stores it before any
+	// elector starts, so the callbacks observe it without further
+	// synchronization; the constructor's Background value covers the direct
+	// callback calls of tests that never went through Run.
+	runCtx context.Context
 }
 
 // klogBridgeOnce guards the process-global klog redirect: klog's output
@@ -220,6 +229,7 @@ func newK8sCoordinator(opts Options, logger *slog.Logger, identity string) (Coor
 		hooks:     opts.Hooks,
 		metrics:   metrics,
 		owned:     owned,
+		runCtx:    context.Background(),
 	}, nil
 }
 
@@ -265,6 +275,10 @@ func (c *k8sCoordinator) Ready() bool { return c.connected.Load() }
 // cancelled skips the channel entirely: the process is stopping and the
 // poller must not start sessions it would drop at once.
 func (c *k8sCoordinator) Run(ctx context.Context) {
+	// Remember the run context for the elector callbacks (markNotOwned tells
+	// a graceful stop from a real loss by it); the write happens before any
+	// elector goroutine starts, so the callbacks see it without locks.
+	c.runCtx = ctx
 	if ctx.Err() != nil {
 		return
 	}
@@ -424,8 +438,12 @@ func (c *k8sCoordinator) markOwned(term *leaseTerm, target string) {
 // calls the callback on every elector exit, even one that never led, so the
 // flag and the gauge are already consistent for those exits and only the
 // log could double-fire; the Lost hook is delivered on every exit anyway
-// (the poller treats a redundant loss as a no-op), while the Warn record
-// stays tied to a real ownership transition.
+// (the poller treats a redundant loss as a no-op), while the log record
+// stays tied to a real ownership transition. The record also splits by the
+// run context: a stop while it is done is the graceful shutdown, whose
+// ReleaseOnCancel release is deliberate, so it logs "target released" at
+// Info instead of the "target lost" Warn of a real loss - an operator must
+// not see an incident on every normal stop.
 func (c *k8sCoordinator) markNotOwned(term *leaseTerm, target string) {
 	c.ownedMu.Lock()
 	defer c.ownedMu.Unlock()
@@ -434,7 +452,11 @@ func (c *k8sCoordinator) markNotOwned(term *leaseTerm, target string) {
 	c.owned[target] = false
 	c.metrics.set(target, false)
 	if wasOwned {
-		c.logger.Warn("target lost", "target", target, "lease", leaseName(target))
+		if c.runCtx.Err() != nil {
+			c.logger.Info("target released", "target", target, "lease", leaseName(target))
+		} else {
+			c.logger.Warn("target lost", "target", target, "lease", leaseName(target))
+		}
 	}
 	if c.hooks.Lost != nil {
 		c.hooks.Lost(target)

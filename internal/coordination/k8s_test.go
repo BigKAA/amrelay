@@ -618,6 +618,102 @@ func TestK8sShutdownReleasesLease(t *testing.T) {
 	}
 }
 
+// countLogRecords returns how many captured records carry message at level.
+func countLogRecords(t *testing.T, h *bufferHandler, level slog.Level, message string) int {
+	t.Helper()
+	n := 0
+	for _, r := range h.collected() {
+		if r.Level == level && r.Message == message {
+			n++
+		}
+	}
+	return n
+}
+
+// A graceful stop (cancel while leading) releases the Lease on purpose: the
+// stop record is exactly one Info "target released" and no "target lost" -
+// an operator must not see a loss incident on every normal stop. The Lost
+// hook still fires on the exit; only the record changes. A capturing
+// handler is safe here despite the discard-logger convention of the k8s
+// tests: the klog bridge keeps the logger of the process's first Run (see
+// discardLogger), so this handler only ever sees this coordinator's own
+// records, and the assertions match exact messages anyway.
+func TestK8sGracefulStopLogsReleased(t *testing.T) {
+	const ns = "amrelay-test"
+	cs := fake.NewSimpleClientset()
+	rec := &hookRecorder{}
+	logs := &bufferHandler{}
+	c, err := New(Options{
+		Config:   k8sTestConfig(ns, time.Second, "billing"),
+		Hooks:    rec.hooks(),
+		Client:   cs,
+		Identity: "replica-release",
+		Logger:   slog.New(logs),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	stop := runCoordinator(t, c)
+	rec.waitAcquired(t, 1)
+	stop()
+
+	if n := countLogRecords(t, logs, slog.LevelInfo, "target released"); n != 1 {
+		t.Errorf("target released logged %d times, want exactly once at Info on the graceful stop", n)
+	}
+	if n := countLogRecords(t, logs, slog.LevelWarn, "target lost"); n != 0 {
+		t.Errorf("target lost logged %d times on the graceful stop, want none", n)
+	}
+	for _, r := range logs.collected() {
+		if r.Message != "target released" {
+			continue
+		}
+		if v, ok := attrOf(t, r, "lease"); !ok || v.String() != leaseName("billing") {
+			t.Errorf("target released lease attribute = %v (present %v), want %q", v, ok, leaseName("billing"))
+		}
+	}
+}
+
+// A real loss (renewals refused past the renew deadline while the run
+// context is alive) keeps the Warn "target lost" record: the
+// released-vs-lost split must not soften a genuine incident. The reactor
+// refuses every Lease update, so after the first loss the restarted elector
+// can never lead again and no further record of either kind can appear.
+func TestK8sLossLogsTargetLost(t *testing.T) {
+	const ns = "amrelay-test"
+	cs := fake.NewSimpleClientset()
+	rec := &hookRecorder{}
+	logs := &bufferHandler{}
+	cs.PrependReactor("update", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("api server refuses lease updates")
+	})
+	c, err := New(Options{
+		Config:   k8sTestConfig(ns, time.Second, "billing"),
+		Hooks:    rec.hooks(),
+		Client:   cs,
+		Identity: "replica-loss-log",
+		Logger:   slog.New(logs),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	stop := runCoordinator(t, c)
+
+	// The acquire is a Create, so it succeeds despite the refused updates.
+	rec.waitAcquired(t, 1)
+	waitDeadline(t, "the loss report", 6*time.Second, func() bool {
+		_, _, lost := rec.calls()
+		return len(lost) >= 1
+	})
+
+	if n := countLogRecords(t, logs, slog.LevelWarn, "target lost"); n != 1 {
+		t.Errorf("target lost logged %d times, want exactly once at Warn on the real loss", n)
+	}
+	if n := countLogRecords(t, logs, slog.LevelInfo, "target released"); n != 0 {
+		t.Errorf("target released logged %d times while the run context is alive, want none", n)
+	}
+	stop()
+}
+
 // Run returns only after EVERY elector returned: with two targets the
 // cancellation releases both Leases, so when Run returns both holders are
 // empty and the replica holds nothing (FR-H5). The test lives in its own

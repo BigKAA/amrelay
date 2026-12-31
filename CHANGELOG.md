@@ -196,7 +196,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   seconds): the owner renews every D/3, loses the target when renewals fail
   for 2D/3, and takes the target back itself once the Lease is free again.
   A graceful stop releases the Leases (the poller stops first, so all
-  guarded work is complete); a crash hands the target to another replica
+  guarded work is complete) and logs the release as `target released` at
+  Info, while a Lease lost to failed renewals is `target lost` at Warn; a
+  crash hands the target to another replica
   within `lease_duration` plus up to one jittered retry period (up to
   1.2 x `lease_duration` / 3). While a replica does not own a target it
   keeps serving the silence API and the facade. In `k8s` mode readiness
