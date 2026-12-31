@@ -177,10 +177,14 @@ func newK8sCoordinator(opts Options, logger *slog.Logger, identity string) (Coor
 		}
 		// The discovery ping carries no context in client-go, so the
 		// per-attempt timeout of the channel probe is enforced by the
-		// client's request timeout. The same bound applies to the elector
-		// requests, where the renew loop applies it anyway; without it a
-		// hanging API server would pile up ping attempts forever.
-		restCfg.Timeout = renewDur
+		// client's request timeout. The bound follows the retry period, not
+		// the renew deadline: one hung request must not consume the whole
+		// renew window, or the elector's retry within that window would
+		// never run - with the retry-period bound two attempts fit into one
+		// renew window. The release after a loss keeps its own RenewDeadline
+		// budget inside client-go, and a hanging API server cannot pile up
+		// ping attempts forever either way.
+		restCfg.Timeout = retryDur
 		client, err = kubernetes.NewForConfig(restCfg)
 		if err != nil {
 			return nil, fmt.Errorf("coordination: cannot build the kubernetes client for k8s coordination: %w", err)
