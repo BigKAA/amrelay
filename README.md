@@ -27,7 +27,67 @@ Metric `amrelay_lease_active{target}` is 1 on the owning replica and 0 everywher
 - `amrelay_lease_active{target} == 1 and amrelay_up{target} == 0` - the owner sees the target down;
 - `sum by (target) (amrelay_lease_active) == 0` - no replica owns the target.
 
-The `k8s` coordination type (one Lease per target, moving a target to the surviving replica within `coordination.lease_duration`) is not implemented yet.
+### Coordination type `k8s`
+
+`coordination.type: k8s` elects one owner per target through a Kubernetes `coordination.k8s.io/v1` Lease, so replicas can join, leave and crash without a fixed partition:
+
+```yaml
+coordination:
+  type: k8s
+  # lease_duration: 30s          # D: renewal every D/3, loss after 2D/3
+  # namespace: amrelay            # default: the pod's service account namespace
+  # identity: amrelay-0           # default: the OS hostname (the pod name)
+```
+
+- One Lease per target, named `amrelay-<sha256(target)[:16 hex]>` (`billing` -> `amrelay-0c95c7ece1ce1a97`, `network` -> `amrelay-3009be769fb8f956`, `payments` -> `amrelay-df384ae97c77ad30`). The name is deterministic, so RBAC can be scoped with precomputed `resourceNames`. The Lease carries the `amrelay.target` label with the target name (`kubectl get leases -l amrelay.target=billing`); it is a label rather than an annotation because client-go's `LeaseLock` propagates labels from the lock metadata, not annotations.
+- The replica owns the target while it renews the Lease. With `coordination.lease_duration` = D (default 30 s): renewals every D/3 (10 s), the target is lost when renewals fail for 2D/3 (20 s), and `coordination.identity` is the Lease holder identity. It MUST be unique per replica (the default pod name is).
+- After a graceful stop the Leases are released at once, so another replica takes the targets over immediately; after a crash the takeover takes up to `lease_duration`. A replica that loses a target stops polling it and clears its state without `resolved` events - the new owner's reconciliation closes what resolved during the handover. A replica that does not own a target still serves the whole silence API and the Alertmanager facade, exactly like in `static` mode.
+- Readiness (`/readyz`) answers 200 in `k8s` mode only after the Kubernetes API answered; outside a cluster the mode refuses to start with exit code 1.
+- Shutdown: the poller stops first (its work is what the ownership guards), then the coordinator releases the Leases in parallel with the dispatcher drain - a release can take up to the renew deadline when the API server hangs, so it does not eat the drain budget.
+- API server load: every replica issues about `targets x 3` requests per `lease_duration` (one probe on startup, then per-target renewals with occasional conflict retries).
+
+The Lease work needs RBAC in the Lease namespace. `create` cannot be scoped with `resourceNames` (the name is not known at authorization time), so it gets its own rule; `get` and `update` are scoped to the deterministic names:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: amrelay
+  namespace: amrelay
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: amrelay-leases
+  namespace: amrelay
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames:
+      - amrelay-0c95c7ece1ce1a97   # billing
+      - amrelay-3009be769fb8f956   # network
+      - amrelay-df384ae97c77ad30   # payments
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: amrelay-leases
+  namespace: amrelay
+subjects:
+  - kind: ServiceAccount
+    name: amrelay
+    namespace: amrelay
+roleRef:
+  kind: Role
+  name: amrelay-leases
+  apiGroup: rbac.authorization.k8s.io
+```
+
+The two HA alerting rules above apply to `k8s` unchanged.
 
 ## Status
 

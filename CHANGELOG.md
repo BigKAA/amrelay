@@ -175,8 +175,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every target has exactly one owner while every replica is up and the rule
   needs no communication (every replica computes the same partition from the
   target names alone). The configuration section also carries `identity`
-  (the holder identity, default the OS hostname) and `lease_duration`; the
-  `k8s` type is not implemented yet
+  (the holder identity, default the OS hostname) and `lease_duration` (the
+  timing base of the `k8s` type, see below)
 - Ownership semantics of the poller: under the coordinator every target
   starts not owned and waits. The ownership grant starts a session with a
   full state reset and a first poll; a loss stops the polling, resets the
@@ -184,6 +184,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reconciliation of the new owner closes what resolved during the
   handover). Reconciliation is triggered at the start of every ownership
   session, so a moved target is reconciled at once
+- The `k8s` coordination type: one Kubernetes Lease per target through
+  client-go leader election. The Lease lives in `coordination.namespace`
+  (default: the namespace projected into the pod's service account) and is
+  named `amrelay-<sha256(target)[:16 hex]>` (`billing` ->
+  `amrelay-0c95c7ece1ce1a97`), deterministic so RBAC can be scoped with
+  precomputed `resourceNames`; it carries the `amrelay.target` label with
+  the target name (a label, because client-go's `LeaseLock` propagates
+  labels from the lock metadata and drops annotations). Timings derive from
+  `coordination.lease_duration` (D, default 30 s): the owner renews every
+  D/3, loses the target when renewals fail for 2D/3, and takes the target
+  back itself once the Lease is free again. A graceful stop releases the
+  Leases (the poller stops first, so all guarded work is complete); a crash
+  hands the target to another replica within `lease_duration`. While a
+  replica does not own a target it keeps serving the silence API and the
+  facade. In `k8s` mode readiness waits for the Kubernetes API to answer
+  and the mode refuses to start outside a cluster. Requires the
+  `k8s.io/client-go` dependency (v0.35.12, the newest release compatible
+  with Go 1.25) and `leases` `get`/`create`/`update` permissions in the
+  Lease namespace; the README shows the Role snippet. client-go logs
+  through klog: the coordinator bridges klog into the structured log
+  (severity-mapped records with `component=klog`)
 - Metric `amrelay_lease_active{target}`: 1 while this replica owns the
   target, 0 otherwise. Alerting on a multi-replica deployment: the owner
   sees the target down is `amrelay_lease_active{target} == 1 and

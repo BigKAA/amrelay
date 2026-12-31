@@ -48,8 +48,94 @@ API и фасад Alertmanager - представление алертов и si
   видит цель недоступной;
 - `sum by (target) (amrelay_lease_active) == 0` - цель не принадлежит никому.
 
-Тип координации `k8s` (по Lease на цель, переход цели к выжившей реплике в
-пределах `coordination.lease_duration`) пока не реализован.
+### Тип координации `k8s`
+
+`coordination.type: k8s` выбирает одного владельца на цель через Kubernetes
+Lease (`coordination.k8s.io/v1`). Реплики могут добавляться, уходить и
+падать без фиксированного разбиения:
+
+```yaml
+coordination:
+  type: k8s
+  # lease_duration: 30s          # D: продление каждые D/3, потеря после 2D/3
+  # namespace: amrelay            # по умолчанию: namespace сервис-аккаунта пода
+  # identity: amrelay-0           # по умолчанию: имя хоста (имя пода)
+```
+
+- Одна Lease на цель, имя `amrelay-<sha256(target)[:16 hex]>`
+  (`billing` -> `amrelay-0c95c7ece1ce1a97`, `network` ->
+  `amrelay-3009be769fb8f956`, `payments` -> `amrelay-df384ae97c77ad30`).
+  Имя детерминировано, поэтому в RBAC можно заранее перечислить имена через
+  `resourceNames`. Lease несет метку `amrelay.target` с именем цели
+  (`kubectl get leases -l amrelay.target=billing`). Это метка, а не
+  аннотация: `LeaseLock` из client-go переносит из метаданных лока только
+  метки, аннотации отбрасываются.
+- Реплика владеет целью, пока продлевает Lease. При
+  `coordination.lease_duration` = D (по умолчанию 30 с) продление идет
+  каждые D/3 (10 с), цель теряется, если продления не удавались 2D/3 (20 с),
+  а `coordination.identity` - идентичность владельца в Lease. Она обязана
+  быть уникальной на реплику (имя пода по умолчанию уникально).
+- После аккуратной остановки Lease освобождаются сразу, и цели сразу
+  подхватывает другая реплика; после падения переход занимает до
+  `lease_duration`. Реплика, потерявшая цель, перестает ее опрашивать и
+  очищает состояние без `resolved`-событий - сверка нового владельца закроет
+  то, что закрылось при передаче. Реплика без цели обслуживает весь silence
+  API и фасад Alertmanager, как и в режиме `static`.
+- Готовность (`/readyz`) в режиме `k8s` отвечает 200 только после ответа
+  Kubernetes API; вне кластера режим отказывается стартовать с кодом 1.
+- Остановка: сначала останавливается поллер (его работа и есть то, что
+  охраняет владение), затем координатор освобождает Lease параллельно с
+  сливом очередей диспетчера - освобождение может занять до renew-дедлайна,
+  если API-сервер виснет, поэтому оно не съедает бюджет слива.
+- Нагрузка на API-сервер: каждая реплика делает около `цели x 3` запроса за
+  `lease_duration` (одна проба на старте, затем продления по целям с
+  редкими повторами после конфликтов).
+
+Lease нужны права в namespace этих Lease. `create` нельзя ограничить через
+`resourceNames` (имя на момент проверки прав еще не существует), поэтому
+оно вынесено в отдельное правило; `get` и `update` ограничены
+детерминированными именами:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: amrelay
+  namespace: amrelay
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: amrelay-leases
+  namespace: amrelay
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames:
+      - amrelay-0c95c7ece1ce1a97   # billing
+      - amrelay-3009be769fb8f956   # network
+      - amrelay-df384ae97c77ad30   # payments
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: amrelay-leases
+  namespace: amrelay
+subjects:
+  - kind: ServiceAccount
+    name: amrelay
+    namespace: amrelay
+roleRef:
+  kind: Role
+  name: amrelay-leases
+  apiGroup: rbac.authorization.k8s.io
+```
+
+Два правила алертинга выше действуют и для `k8s` без изменений.
 
 ## Статус
 
