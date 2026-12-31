@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="amrelay-refresh" content="{{.Refresh}}">
+  <title>amrelay - config</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" href="data:,">
+</head>
+<body data-page="config">
+  <header class="page-header">
+    <div class="header-title">
+      <span class="product">amrelay</span>
+      <span id="version" class="muted">{{.Version}}</span>
+    </div>
+    <nav class="page-nav">
+      <a href="/">Targets</a>
+      <a href="/config" class="active">Config</a>
+    </nav>
+    <div id="header-facts" class="header-facts muted"></div>
+    <div id="updated" class="header-updated muted"></div>
+  </header>
+  <div id="error-banner" class="banner hidden" role="alert"></div>
+  <main>
+    <p class="hint">Secrets are redacted by the server; *_file paths stay visible.</p>
+    <pre id="config-yaml" class="config-yaml"></pre>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>
