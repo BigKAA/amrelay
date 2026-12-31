@@ -34,9 +34,10 @@ const (
 // Result values for the usual outcomes; failures carry the sanitized error
 // text in the result attribute instead.
 const (
-	ResultCreated       = "created"
-	ResultDeleted       = "deleted"
-	ResultAlreadyAbsent = "already_absent"
+	ResultCreated        = "created"
+	ResultDeleted        = "deleted"
+	ResultAlreadyAbsent  = "already_absent"
+	ResultAlreadyExpired = "already_expired"
 )
 
 // Entry is one silence write operation to record. The zero fields are
@@ -52,7 +53,7 @@ type Entry struct {
 	Comment   string                 // comment the caller supplied
 	Subject   string                 // authenticated API subject, empty when authentication is off
 	Remote    string                 // remote address of the request; Log records the host only
-	Result    string                 // created, deleted, already_absent or the error text
+	Result    string                 // created, deleted, already_absent, already_expired or the error text
 }
 
 // Log writes one audit record at Info through the application logger.

@@ -25,9 +25,12 @@ func (h *Handler) handleSilenceByID(w http.ResponseWriter, r *http.Request) {
 
 // deleteSilence deletes one silence. The prefetch is best effort: when the
 // fetch fails, the audit record still carries the id and the result of the
-// delete itself. The already-absent case is detected through the prefetch
-// - DeleteSilence maps Alertmanager's 404 to success, so the answer alone
-// cannot tell "deleted now" from "gone already".
+// delete itself. The prefetch also tells the success outcomes apart:
+// Alertmanager (verified against v0.35.1) never removes a silence on
+// DELETE - it moves the silence to the expired state and answers 200 again
+// for a second DELETE of the same id, not 404 - so a 404 on the prefetch
+// means the id never existed (already_absent), while a prefetched silence
+// already in the expired state was deleted once before (already_expired).
 func (h *Handler) deleteSilence(w http.ResponseWriter, r *http.Request) {
 	target := r.PathValue("target")
 	id := r.PathValue("id")
@@ -43,6 +46,7 @@ func (h *Handler) deleteSilence(w http.ResponseWriter, r *http.Request) {
 
 	silence, prefetchErr := client.GetSilence(r.Context(), id)
 	alreadyAbsent := errors.Is(prefetchErr, alertmanager.ErrNotFound)
+	alreadyExpired := silence != nil && silence.Status.State == "expired"
 
 	subject, _ := auth.Subject(r.Context())
 	entry := audit.Entry{
@@ -72,7 +76,11 @@ func (h *Handler) deleteSilence(w http.ResponseWriter, r *http.Request) {
 
 	h.metrics.record(target, opDelete, resultSuccess)
 	entry.Result = audit.ResultDeleted
-	if alreadyAbsent {
+	if alreadyExpired {
+		// The prefetch saw the silence in the expired state: this delete
+		// repeated an earlier one.
+		entry.Result = audit.ResultAlreadyExpired
+	} else if alreadyAbsent {
 		entry.Result = audit.ResultAlreadyAbsent
 	}
 	audit.Log(h.logger, entry)

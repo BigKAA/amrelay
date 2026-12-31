@@ -128,10 +128,16 @@ func (h *Handler) forwardCreate(w http.ResponseWriter, r *http.Request, target s
 
 // forwardDelete forwards one silence delete and audits the operation: the
 // silence is fetched first, best effort, so the record carries what was
-// deleted, and the already-absent case is detected through that prefetch.
+// deleted, and the prefetch tells the success outcomes apart. Alertmanager
+// (verified against v0.35.1) never removes a silence on DELETE - it moves
+// the silence to the expired state and answers 200 again for a second
+// DELETE of the same id, not 404 - so a 404 on the prefetch means the id
+// never existed (already_absent), while a prefetched silence already in the
+// expired state was deleted once before (already_expired).
 func (h *Handler) forwardDelete(w http.ResponseWriter, r *http.Request, target string, client *alertmanager.Client, id, path string) {
 	silence, prefetchErr := client.GetSilence(r.Context(), id)
 	alreadyAbsent := errors.Is(prefetchErr, alertmanager.ErrNotFound)
+	alreadyExpired := silence != nil && silence.Status.State == "expired"
 	status, _, failure := h.forwardAndCopy(w, r, client, http.MethodDelete, path, nil, "")
 
 	entry := audit.Entry{
@@ -150,6 +156,10 @@ func (h *Handler) forwardDelete(w http.ResponseWriter, r *http.Request, target s
 	switch {
 	case failure != "":
 		entry.Result = "error: " + failure
+	case alreadyExpired:
+		// The prefetch saw the silence in the expired state: this delete
+		// repeated an earlier one.
+		entry.Result = audit.ResultAlreadyExpired
 	case status == http.StatusNotFound:
 		// Alertmanager's 404 counts as success for the caller; in the audit
 		// it is its own outcome.

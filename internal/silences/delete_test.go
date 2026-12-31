@@ -136,6 +136,35 @@ func TestSilenceCreateTransportErrorAuditText(t *testing.T) {
 	}
 }
 
+// TestSilenceDeleteAlreadyExpired pins the repeated-delete outcome:
+// Alertmanager never removes a silence on DELETE, it expires it and answers
+// 200 again for a second DELETE, so a prefetched silence already in the
+// expired state is audited as already_expired, not as deleted.
+func TestSilenceDeleteAlreadyExpired(t *testing.T) {
+	hs := newHarnessWithTargets(t, nil)
+	hs.start(t)
+	hs.waitState(t, "billing", targetStateActive)
+	handler := hs.handlerWithLogs(t)
+	const expired = `{"id":"sil-old","matchers":[{"name":"alertname","value":"DiskFull"}],` +
+		`"createdBy":"oncall","comment":"maintenance","status":{"state":"expired"}}`
+	scriptedDelete(hs, http.StatusOK, expired, http.StatusOK, `{}`)
+
+	code, _, resp := getJSON(t, handler, http.MethodDelete, "/api/v1/silences/billing/sil-old", "")
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (%v)", code, resp)
+	}
+	record := decodeLastRecord(t, hs.logs.String())
+	if record["result"] != "already_expired" {
+		t.Errorf("result = %v, want already_expired", record["result"])
+	}
+	if record["silence_id"] != "sil-old" {
+		t.Errorf("silence_id = %v, want the id of the expired silence", record["silence_id"])
+	}
+	if got := opSeriesValue(t, hs.reg, "billing", "delete", "success"); got != 1 {
+		t.Errorf("delete success series = %v, want 1 (already expired is a success)", got)
+	}
+}
+
 func TestSilenceDeleteValidation(t *testing.T) {
 	hs := newHarnessWithTargets(t, nil)
 

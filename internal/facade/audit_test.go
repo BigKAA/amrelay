@@ -225,6 +225,36 @@ func TestFacadeDeleteAlreadyAbsentAudited(t *testing.T) {
 	}
 }
 
+// TestFacadeDeleteAlreadyExpiredAudited pins the repeated-delete outcome
+// through the facade: Alertmanager never removes a silence on DELETE, it
+// expires it and answers 200 again for a second DELETE, so a prefetched
+// silence already in the expired state is audited as already_expired.
+func TestFacadeDeleteAlreadyExpiredAudited(t *testing.T) {
+	hs := newAuditHarness(t)
+	hs.am.setScript(func(r *http.Request, _ []byte) (int, string) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v2/silence/"):
+			return http.StatusOK, `{"id":"sil-old","matchers":[{"name":"team","value":"ops"}],"createdBy":"oncall","comment":"c","status":{"state":"expired"}}`
+		case r.Method == http.MethodDelete:
+			return http.StatusOK, `{}`
+		default:
+			return http.StatusOK, `{}`
+		}
+	})
+
+	code, _, _ := call(t, hs.url, http.MethodDelete, "/am/billing/api/v2/silence/sil-old", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	record := decodeLastAudit(t, hs.logs.String())
+	if record["result"] != "already_expired" {
+		t.Errorf("result = %v, want already_expired", record["result"])
+	}
+	if record["matchers"] != "team=ops" {
+		t.Errorf("matchers = %v, want the prefetched matcher expressions", record["matchers"])
+	}
+}
+
 func TestFacadeReadsAreNeverAudited(t *testing.T) {
 	hs := newAuditHarness(t)
 	hs.am.setScript(func(*http.Request, []byte) (int, string) {
