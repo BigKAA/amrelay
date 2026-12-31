@@ -365,3 +365,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scalar is replaced by `<redacted>` and every problem line is stripped of
   control characters and capped at 200 runes, so a misplaced secret cannot
   reach stderr before the redacting logger exists
+- Audit records bound the caller-supplied `createdBy` and `comment` texts
+  at 500 runes with control characters stripped (both through the Silence
+  API and the facade, on failed operations too), and the echoed duration of
+  an invalid-duration create answer is capped at 100 runes

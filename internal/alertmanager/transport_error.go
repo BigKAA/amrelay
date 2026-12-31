@@ -31,9 +31,9 @@ func TransportErrorText(err error) string {
 	}
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return cleanText(ue.Op+" "+transportURL(ue.URL)+": "+ue.Err.Error(), maxTransportErrorChars)
+		return CleanText(ue.Op+" "+transportURL(ue.URL)+": "+ue.Err.Error(), maxTransportErrorChars)
 	}
-	return cleanText(err.Error(), maxTransportErrorChars)
+	return CleanText(err.Error(), maxTransportErrorChars)
 }
 
 // transportURL renders the request URL of a url.Error without its query and
@@ -54,10 +54,13 @@ func transportURL(raw string) string {
 	return raw
 }
 
-// cleanText strips control characters (they cannot appear in a legit error
-// text but could forge log lines) and caps the result at maxRunes runes,
-// counted after stripping.
-func cleanText(s string, maxRunes int) string {
+// CleanText strips control characters (they cannot appear in a legit error
+// or audit text but could forge log lines) and caps the result at maxRunes
+// runes, counted after stripping. It is the shared bounder for every
+// caller-supplied or upstream-supplied text that reaches an API answer, a
+// log line or an audit record: the other packages bound their echoed
+// request fields through it so the limits stay one implementation.
+func CleanText(s string, maxRunes int) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	n := 0

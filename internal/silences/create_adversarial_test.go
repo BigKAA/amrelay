@@ -298,14 +298,18 @@ func cloneLabels(src map[string]string) map[string]string {
 }
 
 // TestSilenceCreateCommentAuditStaysOneLine pins that a comment carrying
-// newlines and quotes cannot break the audit record: the JSON handler keeps
-// one decodable record per operation and the text handler quotes the value
-// into a single line.
+// newlines and quotes cannot break the audit record: the audit bound strips
+// the control characters, so a multi-line comment reaches the record as one
+// flattened line, and the JSON and text handlers each keep one decodable
+// record per operation.
 func TestSilenceCreateCommentAuditStaysOneLine(t *testing.T) {
 	hs := readyHarness(t, nil)
 	handler := hs.handlerWithLogs(t)
 
 	const comment = "line one\nline two \"quoted\" 'single' \\ backslash"
+	// The record carries the comment without its newline: control
+	// characters are stripped, quotes and backslashes stay.
+	const flattened = "line oneline two \"quoted\" 'single' \\ backslash"
 	body := `{"target":"billing","createdBy":"qa-author","comment":` +
 		jsonCommentLiteral(comment) + `,"duration":"1h","matchers":[{"name":"a","value":"b"}]}`
 
@@ -317,7 +321,7 @@ func TestSilenceCreateCommentAuditStaysOneLine(t *testing.T) {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 
-	// JSON handler: exactly one record line, decodable, comment intact.
+	// JSON handler: exactly one record line, decodable, comment flattened.
 	lines := strings.Split(strings.TrimSpace(hs.logs.String()), "\n")
 	if len(lines) != 1 {
 		t.Fatalf("JSON handler wrote %d lines, want 1 (the comment broke the record):\n%s", len(lines), hs.logs.String())
@@ -326,8 +330,8 @@ func TestSilenceCreateCommentAuditStaysOneLine(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &record); err != nil {
 		t.Fatalf("the record is not valid JSON: %v\n%s", err, lines[0])
 	}
-	if record["comment"] != comment {
-		t.Errorf("comment = %q, want the original text", record["comment"])
+	if record["comment"] != flattened {
+		t.Errorf("comment = %q, want the flattened text %q", record["comment"], flattened)
 	}
 
 	// Text handler: a second handler on the same poller without metrics.
@@ -347,8 +351,8 @@ func TestSilenceCreateCommentAuditStaysOneLine(t *testing.T) {
 	if len(textLines) != 1 {
 		t.Fatalf("text handler wrote %d lines, want 1:\n%s", len(textLines), textLogs.String())
 	}
-	if !strings.Contains(textLines[0], `comment="line one\nline two \"quoted\" 'single' \\ backslash"`) {
-		t.Errorf("text record = %q, want the escaped comment", textLines[0])
+	if !strings.Contains(textLines[0], `comment="line oneline two \"quoted\" 'single' \\ backslash"`) {
+		t.Errorf("text record = %q, want the flattened comment", textLines[0])
 	}
 }
 

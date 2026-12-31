@@ -134,7 +134,7 @@ func upstreamMessage(body []byte) string {
 	if err := json.Unmarshal(body, &payload); err != nil || payload.Error == "" {
 		return ""
 	}
-	return cleanText(payload.Error, maxUpstreamMessageChars)
+	return CleanText(payload.Error, maxUpstreamMessageChars)
 }
 
 // Silences lists the silences of the target (GET /api/v2/silences). On an

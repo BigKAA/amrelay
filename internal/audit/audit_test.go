@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/BigKAA/amrelay/internal/alertmanager"
 )
@@ -143,5 +145,19 @@ func TestRemoteHost(t *testing.T) {
 				t.Errorf("RemoteHost(%q) = %q, want %q", tt.addr, got, tt.want)
 			}
 		})
+	}
+}
+
+// CallerText bounds the caller-supplied fields: 10,000 runes arrive capped
+// at 500, control characters are stripped, and a short text passes through.
+func TestCallerTextBoundsCallerFields(t *testing.T) {
+	if got := CallerText(strings.Repeat("x", 10_000)); utf8.RuneCountInString(got) != MaxCallerFieldRunes {
+		t.Errorf("CallerText kept %d runes, want %d", utf8.RuneCountInString(got), MaxCallerFieldRunes)
+	}
+	if got := CallerText("ops\x07\x01user"); got != "opsuser" {
+		t.Errorf("CallerText kept control characters: %q", got)
+	}
+	if got := CallerText("oncall"); got != "oncall" {
+		t.Errorf("CallerText changed a short field: %q", got)
 	}
 }

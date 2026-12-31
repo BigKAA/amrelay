@@ -56,6 +56,22 @@ type Entry struct {
 	Result    string                 // created, deleted, already_absent, already_expired or the error text
 }
 
+// MaxCallerFieldRunes bounds the caller-supplied texts of an audit record:
+// createdBy and comment arrive in request bodies of up to 64 KiB (Silence
+// API) or 1 MiB (facade) and would otherwise reach every record unbounded,
+// including the record of a failed create. 500 runes match the bound the
+// Alertmanager client already applies to upstream error texts and are
+// enough to identify the author and the intent.
+const MaxCallerFieldRunes = 500
+
+// CallerText bounds a caller-supplied audit field: control characters are
+// stripped (they could forge log lines) and the text is capped at
+// MaxCallerFieldRunes runes. The Silence API and the facade apply it where
+// they build the Entry, so both surfaces record the same shape.
+func CallerText(s string) string {
+	return alertmanager.CleanText(s, MaxCallerFieldRunes)
+}
+
 // Log writes one audit record at Info through the application logger.
 func Log(logger *slog.Logger, e Entry) {
 	if logger == nil {
