@@ -16,8 +16,10 @@ the workflow) pointing at amrelay:
   silence API)
 - `method`: `POST`
 - authentication: either an `api_key` holding an amrelay bearer token (sent
-  as `Authorization: Bearer <token>`) or the basic auth fields of an amrelay
-  user configured under `api.auth.type: basic`
+  as `Authorization: Bearer <token>`) or the basic auth fields of the Keep
+  webhook provider, named exactly `http_basic_authentication_username` and
+  `http_basic_authentication_password`, holding an amrelay user configured
+  under `api.auth.type: basic`
 
 Both map to the API authentication of amrelay's main server; the token or
 user must be allowed by `api.auth` in the amrelay configuration.
@@ -40,6 +42,11 @@ amrelay rejects the request and asks for the source fingerprint.
 The other body fields: `target` is the amrelay target name, and exactly one
 of `duration` (Go duration syntax, e.g. `2h`) or `endsAt` (RFC 3339, in the
 future) sets the term; `comment` and `createdBy` are required.
+
+`createdBy` must be a non-empty static text (the workflow example uses
+`keep-workflow`): Keep's alert model has no creator field, so a template
+over the alert cannot produce an author, and amrelay rejects an empty
+`createdBy` with 400.
 
 ## curl equivalent
 

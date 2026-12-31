@@ -28,4 +28,8 @@ workflow:
           # timestamp. Exactly one of the two.
           duration: "2h"
           comment: "Silenced from Keep"
-          createdBy: "{{ alert.createdBy }}"
+          # createdBy must be a static non-empty text: Keep's alert model
+          # (AlertDto) carries no creator field, so a template like
+          # "{{ alert.createdBy }}" renders as an empty string and amrelay
+          # rejects the request with 400 (createdBy must not be empty).
+          createdBy: "keep-workflow"
