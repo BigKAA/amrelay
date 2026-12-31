@@ -106,6 +106,36 @@ func TestSilenceDeleteAlreadyAbsent(t *testing.T) {
 	}
 }
 
+// TestSilenceCreateTransportErrorAuditText pins the audit result of an
+// attempted create against an unreachable Alertmanager: the sanitized
+// transport error (method, path, cause) and never the raw url.Error text.
+func TestSilenceCreateTransportErrorAuditText(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	dead.Close()
+	hs := newHarnessWithTargets(t, nil, config.Target{
+		Name:         "offline",
+		URLs:         []string{dead.URL},
+		Timeout:      config.Duration{Duration: 300 * time.Millisecond},
+		PollInterval: config.Duration{Duration: time.Hour},
+	})
+	handler := hs.handlerWithLogs(t)
+
+	body := `{"target":"offline","createdBy":"ops","comment":"c","duration":"1h","matchers":[{"name":"a","value":"b"}]}`
+	code, _, resp := getJSON(t, handler, http.MethodPost, "/api/v1/silences", body)
+	if code != http.StatusBadGateway || resp["errorType"] != errTypeUpstream {
+		t.Fatalf("create on an unreachable target = (%d, %v), want 502 %q", code, resp["errorType"], errTypeUpstream)
+	}
+
+	record := decodeLastRecord(t, hs.logs.String())
+	result, _ := record["result"].(string)
+	if !strings.Contains(result, "Post http://") || !strings.Contains(result, "/api/v2/silences") || !strings.Contains(result, "dial tcp") {
+		t.Errorf("audit result = %q, want the sanitized method, path and cause", result)
+	}
+	if strings.Contains(result, "Authorization") || strings.Contains(result, "secret") {
+		t.Errorf("audit result = %q leaks credential-shaped text", result)
+	}
+}
+
 func TestSilenceDeleteValidation(t *testing.T) {
 	hs := newHarnessWithTargets(t, nil)
 

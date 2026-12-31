@@ -110,7 +110,7 @@ func (h *Handler) createSilence(w http.ResponseWriter, r *http.Request) {
 	silenceID, err := client.CreateSilence(r.Context(), post)
 	if err != nil {
 		h.metrics.record(req.Target, opCreate, resultError)
-		entry.Result = err.Error()
+		entry.Result = alertmanager.TransportErrorText(err)
 		audit.Log(h.logger, entry)
 		h.writeUpstreamError(w, err)
 		return

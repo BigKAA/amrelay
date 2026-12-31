@@ -18,7 +18,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/BigKAA/amrelay/internal/config"
+	"github.com/BigKAA/amrelay/internal/poller"
+	"github.com/BigKAA/amrelay/internal/state"
 )
 
 // callNoRedirect performs one request without following redirects, so a
@@ -492,5 +496,53 @@ func TestFacadeHungUpstreamBoundedByTimeout(t *testing.T) {
 	}
 	if elapsed > 2500*time.Millisecond {
 		t.Errorf("the hung upstream held the request for %s, want a 502 bounded by the 300ms timeout", elapsed)
+	}
+}
+
+// TestFacadeTransportFailureLogKeepsQueryOutOfIt pins the Warn log of a
+// transport failure: it names the method, the path and the sanitized cause,
+// but never the forwarded raw query, however long the caller made it.
+func TestFacadeTransportFailureLogKeepsQueryOutOfIt(t *testing.T) {
+	dead := deadURL(t)
+	offline := config.Target{
+		Name:         "offline",
+		URLs:         []string{dead},
+		Timeout:      config.Duration{Duration: 300 * time.Millisecond},
+		PollInterval: config.Duration{Duration: time.Hour},
+	}
+	cfg := &config.Config{Mode: state.ModeFork, ResolveAfter: 2, Targets: []config.Target{offline}}
+	reg := prometheus.NewRegistry()
+	logs := &syncBuffer{}
+	p, err := poller.New(poller.Options{Config: cfg, Registry: reg, Logger: testLogger()})
+	if err != nil {
+		t.Fatalf("poller.New: %v", err)
+	}
+	h, err := New(Options{Poller: p, Registry: reg, Logger: newSlogJSON(logs)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	mux := http.NewServeMux()
+	h.Mount(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	query := "v=" + strings.Repeat("q", 8000)
+	code, _, body := call(t, srv.URL, http.MethodGet, "/am/offline/api/v2/alerts?"+query, "", nil)
+	if code != http.StatusBadGateway {
+		t.Fatalf("status = %d (%q), want 502", code, body)
+	}
+	if strings.Contains(body, strings.Repeat("q", 100)) {
+		t.Errorf("502 body %q carries the query", body)
+	}
+
+	captured := logs.String()
+	if strings.Contains(captured, strings.Repeat("q", 100)) {
+		t.Errorf("the forward failure log carries the query: %s", captured)
+	}
+	if !strings.Contains(captured, "/api/v2/alerts") {
+		t.Errorf("the forward failure log misses the path: %s", captured)
+	}
+	if !strings.Contains(captured, "dial tcp") {
+		t.Errorf("the forward failure log misses the cause: %s", captured)
 	}
 }

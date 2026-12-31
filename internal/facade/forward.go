@@ -159,21 +159,23 @@ func (h *Handler) forwardDelete(w http.ResponseWriter, r *http.Request, target s
 // including Alertmanager's 4xx/5xx error bodies (Keep's provider carries
 // them into its own error texts). A transport failure or a redirect is not
 // an API answer: it answers 502 with the fixed unreachable text, logs the
-// sanitized transport error at Warn, and reports failure to the caller so
+// sanitized transport error at Warn (the raw url.Error text would carry the
+// full upstream URL with its query), and reports failure to the caller so
 // an audit record can still be written. It returns the upstream status and
 // body of a passed-through answer, or failure = the sanitized error text.
 func (h *Handler) forwardAndCopy(w http.ResponseWriter, r *http.Request, client *alertmanager.Client, method, pathAndQuery string, body []byte, contentType string) (int, []byte, string) {
 	result, err := client.Forward(r.Context(), method, pathAndQuery, body, contentType)
 	var ue *alertmanager.UpstreamError
 	if err != nil && (!errors.As(err, &ue) || ue.StatusCode < http.StatusBadRequest || result == nil) {
+		failure := alertmanager.TransportErrorText(err)
 		h.logger.Warn("facade forward failed",
 			"target", metricTarget(r.PathValue("target")),
 			"method", method,
 			"path", pathOnly(pathAndQuery),
-			"error", err.Error(),
+			"error", failure,
 		)
 		h.writeError(w, http.StatusBadGateway, errorUnreachable, "")
-		return 0, nil, err.Error()
+		return 0, nil, failure
 	}
 	if result.ContentType != "" {
 		w.Header().Set("Content-Type", result.ContentType)

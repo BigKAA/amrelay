@@ -12,9 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
-	"strings"
 	"time"
-	"unicode"
 )
 
 // silenceIDPattern constrains silence ids before they enter a URL path.
@@ -129,27 +127,7 @@ func upstreamMessage(body []byte) string {
 	if err := json.Unmarshal(body, &payload); err != nil || payload.Error == "" {
 		return ""
 	}
-	return cleanMessage(payload.Error)
-}
-
-// cleanMessage strips control characters (they cannot appear in a legit
-// error text but could forge log lines) and caps the result at
-// maxUpstreamMessageChars runes, counted after stripping.
-func cleanMessage(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	n := 0
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			continue
-		}
-		b.WriteRune(r)
-		n++
-		if n >= maxUpstreamMessageChars {
-			break
-		}
-	}
-	return b.String()
+	return cleanText(payload.Error, maxUpstreamMessageChars)
 }
 
 // Silences lists the silences of the target (GET /api/v2/silences). On an

@@ -64,7 +64,7 @@ func (h *Handler) deleteSilence(w http.ResponseWriter, r *http.Request) {
 
 	if err := client.DeleteSilence(r.Context(), id); err != nil {
 		h.metrics.record(target, opDelete, resultError)
-		entry.Result = err.Error()
+		entry.Result = alertmanager.TransportErrorText(err)
 		audit.Log(h.logger, entry)
 		h.writeUpstreamError(w, err)
 		return

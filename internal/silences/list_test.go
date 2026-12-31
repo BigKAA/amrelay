@@ -146,6 +146,36 @@ func TestSilencesListUnreachableTarget(t *testing.T) {
 	}
 }
 
+// TestSilencesListUnreachableTargetKeepsQueryOutOfAnswer pins the transport
+// error discipline: the 502 text names the method, the URL path and the
+// cause, but never the forwarded query, however long the caller made it.
+func TestSilencesListUnreachableTargetKeepsQueryOutOfAnswer(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	dead.Close()
+	hs := newHarnessWithTargets(t, nil, config.Target{
+		Name:         "offline",
+		URLs:         []string{dead.URL},
+		Timeout:      config.Duration{Duration: 300 * time.Millisecond},
+		PollInterval: config.Duration{Duration: time.Hour},
+	})
+
+	query := "filter=" + strings.Repeat("q", 8000)
+	code, _, body := getJSON(t, hs.h, http.MethodGet, "/api/v1/silences?target=offline&"+query, "")
+	if code != http.StatusBadGateway || body["errorType"] != errTypeUpstream {
+		t.Fatalf("unreachable target = (%d, %v), want 502 %q", code, body["errorType"], errTypeUpstream)
+	}
+	text := body["error"].(string)
+	if strings.Contains(text, strings.Repeat("q", 100)) {
+		t.Errorf("error text %q carries the 8000 character query", text)
+	}
+	if !strings.Contains(text, "/api/v2/silences") {
+		t.Errorf("error text %q misses the upstream path", text)
+	}
+	if !strings.Contains(text, "dial tcp") {
+		t.Errorf("error text %q misses the transport cause", text)
+	}
+}
+
 func TestSilencesListWrongMethod(t *testing.T) {
 	h := newHarnessWithTargets(t, nil).h
 	code, header, body := getJSON(t, h, http.MethodPut, "/api/v1/silences?target=billing", "{}")

@@ -87,8 +87,9 @@ func (h *Handler) listSilences(w http.ResponseWriter, r *http.Request) {
 // fix the request), while a 5xx or a redirect answers upstream 502 with the
 // status only - server-side trouble is not the caller's business and the
 // old discipline keeps bodies out of those errors. A transport failure
-// answers upstream 502 with the sanitized transport error (url.Error texts
-// carry no credentials). The write endpoints share this mapping.
+// answers upstream 502 with the sanitized transport error (a raw url.Error
+// text would carry the full upstream URL with its query). The write
+// endpoints share this mapping.
 func (h *Handler) writeUpstreamError(w http.ResponseWriter, err error) {
 	var ue *alertmanager.UpstreamError
 	if errors.As(err, &ue) && ue.StatusCode >= 400 && ue.StatusCode < 500 {
@@ -104,5 +105,5 @@ func (h *Handler) writeUpstreamError(w http.ResponseWriter, err error) {
 			fmt.Sprintf("alertmanager: unexpected status %d", ue.StatusCode))
 		return
 	}
-	writeError(w, http.StatusBadGateway, errTypeUpstream, err.Error())
+	writeError(w, http.StatusBadGateway, errTypeUpstream, alertmanager.TransportErrorText(err))
 }
