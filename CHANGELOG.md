@@ -167,6 +167,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Example Keep workflow `examples/keep/workflow-silence.yaml` with a README:
   a manual trigger that silences the source alert of a Keep alert through
   amrelay
+- Replica coordination of the poll targets (`coordination.type`, applies to
+  both relay modes): `none` - the replica runs alone and owns every target;
+  `static` - the targets are partitioned across a fixed number of replicas
+  by shard, a replica owns the target exactly when
+  `uint64(sha256(name)[0:8], big-endian) % shard_count == shard_index`, so
+  every target has exactly one owner while every replica is up and the rule
+  needs no communication (every replica computes the same partition from the
+  target names alone). The configuration section also carries `identity`
+  (the holder identity, default the OS hostname) and `lease_duration`; the
+  `k8s` type is not implemented yet
+- Ownership semantics of the poller: under the coordinator every target
+  starts not owned and waits. The ownership grant starts a session with a
+  full state reset and a first poll; a loss stops the polling, resets the
+  state and publishes the unowned snapshot, without `resolved` events (the
+  reconciliation of the new owner closes what resolved during the
+  handover). Reconciliation is triggered at the start of every ownership
+  session, so a moved target is reconciled at once
+- Metric `amrelay_lease_active{target}`: 1 while this replica owns the
+  target, 0 otherwise. Alerting on a multi-replica deployment: the owner
+  sees the target down is `amrelay_lease_active{target} == 1 and
+  amrelay_up{target} == 0`, and no replica owns the target at all is
+  `sum by (target) (amrelay_lease_active) == 0`
+- The `owned` flag in the target status and in every entry of `GET
+  /api/v1/targets`: a target this replica does not own answers the state
+  `unowned`. The alerts view and the fingerprint create on such a replica
+  fetch fresh from Alertmanager (an upstream call under the shared limiter)
+  instead of answering from an empty snapshot, so every replica of a
+  deployment can serve the silence API while exactly one of them polls; a
+  failed fetch answers 502 `upstream`
+- The Alertmanager facade forwards on every replica, writes included: a
+  silence write goes straight to Alertmanager and the owning replica picks
+  the change up on its next poll
+- Readiness (`/readyz`) answers 200 once the configuration is loaded,
+  telemetry is up and the coordination channel is established; on a stop
+  signal it answers 503 at once as before
+- Shutdown order under coordination: the poller stops first (its work is
+  what the ownership guards, so it must finish before anything is
+  released), then the coordinator is cancelled in parallel with the
+  dispatcher drain
 
 ### Changed
 
