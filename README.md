@@ -92,6 +92,23 @@ roleRef:
 
 The two HA alerting rules above apply to `k8s` unchanged.
 
+## Configuration
+
+Configuration comes from a YAML file (`--config`, default `config.yaml`), `AMRELAY_*` environment variables and command-line flags, in that order of increasing precedence. Secret values support the `_FILE` pattern (`keep.api_key_file`, `password_file`, `bearer_token_file` and friends), so they can be mounted as files. Use secrets of at least 8 characters: the log redaction of shorter values also hits unrelated log values.
+
+## Observability
+
+### Status endpoints
+
+The telemetry server (default `:8081`) serves four Prometheus API style endpoints next to `/metrics`, `/healthz` and `/readyz`. All four answer the `{"status":"success","data":...}` envelope; they read in-memory snapshots and answer even while a target's poll hangs.
+
+- `GET /api/v1/status/config` - the effective configuration as YAML with every secret replaced by `<redacted>` (`*_file` paths stay visible);
+- `GET /api/v1/status/targets` - per target, in configuration order: the URL list with the `up`/`down`/`unknown` state of each, the time and duration of the last poll, the last poll error, consecutive failures, the ownership flag, the firing and suppressed alert counts, the sent/failed/dropped event counters, the queue depth, the last send time and error, and the last reconciliation result;
+- `GET /api/v1/status/runtimeinfo` - start time, relay mode, coordination (type, identity, namespace, readiness) and the Keep connection state;
+- `GET /api/v1/status/buildinfo` - version, commit, build date, Go version.
+
+The telemetry server is unauthenticated by design: it serves metrics, probes and status data only, and must not be published through an Ingress or any other public entry point. `telemetry.ui_enabled: false` switches off only the WEB UI pages; the status endpoints and the metrics stay.
+
 ## Status
 
 In development, no release yet.

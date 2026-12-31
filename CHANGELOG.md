@@ -247,6 +247,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   what the ownership guards, so it must finish before anything is
   released), then the coordinator is cancelled in parallel with the
   dispatcher drain
+- A status collector that merges the published snapshots of the poller,
+  the dispatcher, the reconciler and the coordinator into one view on
+  demand: the telemetry server reads it without waiting on any worker
+  goroutine, so probes, metrics and status endpoints answer even while a
+  target's poll hangs (the components bind late through an atomic
+  pointer; before the binding the view reports zero targets and the Keep
+  connection in state `unknown`)
+- Metrics `amrelay_build_info{version,commit,build_date,goversion}` = 1,
+  `amrelay_uptime_seconds` and `amrelay_alerts_active{target,
+  status=firing|suppressed}` (the counts of the last successful poll, 0
+  for a target this replica does not own)
+- Four Prometheus API style status endpoints on the telemetry server
+  (`telemetry.ui_enabled` switches only the WEB UI off, these stay):
+  `GET /api/v1/status/config` - the effective configuration as YAML with
+  every secret replaced by `<redacted>` and every `*_file` path visible;
+  `GET /api/v1/status/targets` - per target in configuration order: the
+  URL list with the `up`/`down`/`unknown` state of each, the time and
+  duration of the last poll, the last poll error, consecutive failures,
+  the ownership flag, firing and suppressed alert counts, the sent,
+  failed and dropped event counters, the queue depth, the last send time
+  and error, and the last reconciliation result (`enabled: false` with
+  the reason when the step never ran); `GET /api/v1/status/runtimeinfo` -
+  start time, relay mode, coordination (type, identity, namespace,
+  readiness) and the Keep connection state (`unknown` before any send,
+  `error` when any target's last delivery attempt failed, `ok`
+  otherwise); `GET /api/v1/status/buildinfo` - version, commit, build
+  date, Go version. All four answer the
+  `{"status":"success","data":...}` envelope; an unknown path under the
+  prefix answers 404 `not_found` and a wrong method 405
+  `method_not_allowed` with `Allow: GET`. The telemetry server stays
+  unauthenticated by design and must not be published through an Ingress
+- `amrelay version` prints the commit, the build date and the Go version
+  next to the version (unset stamps print `unknown`). The Dockerfile
+  takes `COMMIT` and `BUILD_DATE` build args; `make docker` and
+  `make docker-load` fill them from git and the UTC clock, and the CI
+  image build passes the short sha and the UTC build time
 
 ### Changed
 
