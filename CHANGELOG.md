@@ -111,6 +111,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Keep client reads the alerts of a provider: `POST /alerts/query` with
   a CEL filter, pages of 1000 in fingerprint order, a 64 MiB cap per answer
   and one 60 s budget for the whole paged query
+- Authentication of the main API server: `api.auth.type` `none` (default),
+  `basic` (users) or `bearer` (tokens). Every user and every token is
+  compared through SHA-256 digests with `subtle.ConstantTimeCompare` without
+  an early exit; a failure answers 401 with `WWW-Authenticate`. The
+  telemetry server stays without authentication by design
+- TLS for both servers (`cert_file`, `key_file`) and mTLS for the API server
+  (`client_ca_file`), covered by tests with generated certificates
+- Startup warnings in `fork` mode when the facade cannot serve the fork's
+  Keep provider: `api.auth.type: bearer` (the provider only does basic auth)
+  and `client_ca_file` (the provider presents no client certificate)
+- Alertmanager silence calls of the client: `Silences`, `GetSilence`,
+  `CreateSilence`, `DeleteSilence`, `UpstreamError` carrying Alertmanager's
+  own error text (500 characters at most, control characters stripped),
+  `ValidSilenceID` before an id enters a URL, and `Forward` for the facade.
+  A single request to an HA cluster fails over to the next URL only after a
+  connect-phase error (a failed dial, a TLS handshake failure) or, for GET,
+  after any error; a write that reached a server is never replayed, so one
+  request never creates two silences
+- Silence API in `fork` mode, Prometheus-style envelope: `GET /api/v1/targets`,
+  `GET /api/v1/targets/{target}/alerts`, `GET /api/v1/silences?target={target}`
+  (`active`, `silenced`, `expired`, `sort` and `filter` pass through),
+  `POST /api/v1/silences` (`target`, `comment`, `createdBy`, `duration` or
+  `endsAt`, and `fingerprint` or `matchers`) and
+  `DELETE /api/v1/silences/{target}/{id}` (a 404 from Alertmanager counts as
+  success). For a fingerprint the matchers are built from the alert's
+  original Alertmanager labels as exact-equality pairs; the source
+  fingerprint is tried first, and a relayed fingerprint shared by collapsed
+  twins is refused with a hint to use the source fingerprint
+- Alertmanager facade for the fork's Prometheus provider
+  (`alertmanager_url: https://<amrelay>/am/{target}`): exactly
+  `/api/v2/alerts`, `/api/v2/silences`, `/api/v2/silence/{id}` and
+  `/api/v2/status` are forwarded with the method, the raw query string and
+  the body, using the target's configured credentials; every other path
+  under `/am/` answers 404 with Alertmanager's error shape and a wrong
+  method answers 405 with `Allow`; at most 32 forwards run at once, beyond
+  that the facade answers 503. In `classic` mode the facade and the Silence
+  API do not exist and answer 404
+- Audit record for every silence create and delete through the API and the
+  facade, marked `audit=true`: target, silence id, matchers, author, comment,
+  source (`api` or `facade`), subject, remote host and result (`created`,
+  `deleted`, `already_absent`, `already_expired` or the error text). A
+  delete fetches the silence first, best effort, so the record says what was
+  deleted
+- Metrics `amrelay_facade_requests_total{target,method,route,code}` and
+  `amrelay_silence_operations_total{target,operation,result}`
+- Example Keep workflow `examples/keep/workflow-silence.yaml` with a README:
+  a manual trigger that silences the source alert of a Keep alert through
+  amrelay
 
 ### Changed
 
@@ -147,3 +195,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   appears in errors, logs or status data; event responses are not read beyond
   a small drain, query answers are capped at 64 MiB, and redirects are not
   followed
+- The facade forwards only four Alertmanager API paths and validates silence
+  ids before they enter a URL; the caller's `Authorization`, `Cookie` and
+  forwarding headers never reach Alertmanager; request bodies are capped
+  (1 MiB for the facade, 64 KiB for the Silence API) and must arrive within
+  30 s; audit and access logs never carry headers, secrets or the upstream
+  query string
