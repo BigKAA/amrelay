@@ -44,7 +44,8 @@
 // alive) the goroutine waits one RetryPeriod and starts a NEW elector for
 // the same target, so the replica takes the target back once the Lease is
 // free or expired. The worst-case takeover time after a crash of the old
-// owner is lease_duration; a graceful stop releases at once.
+// owner is lease_duration plus up to 2.2 x lease_duration / 3 of jittered
+// acquire delay; a graceful stop releases at once.
 //
 // Readiness (FR-O2): Run first establishes the channel by asking the
 // Kubernetes API for its version, retrying every RetryPeriod until one
@@ -114,7 +115,7 @@ type k8sCoordinator struct {
 	client    kubernetes.Interface
 	namespace string
 	identity  string
-	leaseDur  time.Duration // D: the Lease's duration and the worst-case takeover time
+	leaseDur  time.Duration // D: the Lease's duration; the takeover adds up to 2.2D/3 of jittered acquire delay
 	renewDur  time.Duration // 2D/3: how long the owner keeps retrying renewals before losing
 	retryDur  time.Duration // D/3: the renewal cadence and the restart delay after a loss
 	targets   []string      // target names in configuration order
