@@ -208,6 +208,14 @@ func (t Telemetry) IsZero() bool {
 	return t.Listen == "" && t.UIEnabled == nil && t.RefreshInterval.IsZero() && t.TLS.IsZero()
 }
 
+// UIOn reports whether the WEB UI pages are served: telemetry.ui_enabled is
+// unset (the default is enabled) or set to true. It is the single
+// definition of the default-enabled semantics of the flag, so the wiring
+// cannot drift from the defaults - the same role Keep.ReconcileOn plays.
+func (t Telemetry) UIOn() bool {
+	return t.UIEnabled == nil || *t.UIEnabled
+}
+
 // Target describes one alertmanager instance to poll.
 type Target struct {
 	Name               string            `yaml:"name,omitempty"`

@@ -34,6 +34,7 @@ import (
 	"github.com/BigKAA/amrelay/internal/poller"
 	"github.com/BigKAA/amrelay/internal/reconcile"
 	"github.com/BigKAA/amrelay/internal/server"
+	"github.com/BigKAA/amrelay/internal/server/ui"
 	"github.com/BigKAA/amrelay/internal/silences"
 	"github.com/BigKAA/amrelay/internal/state"
 	"github.com/BigKAA/amrelay/internal/status"
@@ -255,6 +256,22 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	coordinationReady := &atomic.Bool{}
 	ready := func() bool { return started.Load() && coordinationReady.Load() }
 
+	// The built-in WEB UI reads the status endpoints of the same telemetry
+	// server (FR-W). It is built and mounted BEFORE the server starts: the
+	// routes belong before Start (mutating a serving mux is unsafe), and a
+	// build failure must stop the process before anything serves.
+	// telemetry.ui_enabled false registers nothing (FR-W8), so /, /config
+	// and /static/* answer 404 while the status endpoints and /metrics stay.
+	uiPages, err := ui.New(ui.Options{
+		Enabled:         cfg.Telemetry.UIOn(),
+		RefreshInterval: cfg.Telemetry.RefreshInterval.Duration,
+		Version:         version,
+	})
+	if err != nil {
+		logger.Error("cannot build web ui", "error", err)
+		return 1
+	}
+
 	// Telemetry first: constructed and started before anything else, it is
 	// the dependency-free server (FR-O3). The status collector binds late
 	// through Attach, so the endpoints answer from the very first second.
@@ -271,6 +288,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		logger.Error("cannot start telemetry server", "error", err)
 		return 1
 	}
+	uiPages.Mount(telemetry)
 	telemetry.Start()
 	started.Store(true) // telemetry is up; readiness waits for the coordinator's Connected
 	logger.Info("telemetry server started", "addr", telemetry.Addr().String())

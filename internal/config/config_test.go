@@ -1053,3 +1053,24 @@ func TestFlagUsageShowsRealDefaults(t *testing.T) {
 		}
 	}
 }
+
+// TestTelemetryUIOn pins the accessor the serve wiring uses: unset keeps the
+// default true, false switches the pages off.
+func TestTelemetryUIOn(t *testing.T) {
+	enabled := true
+	disabled := false
+	cases := []struct {
+		name string
+		tel  Telemetry
+		want bool
+	}{
+		{"unset keeps the default true", Telemetry{}, true},
+		{"true is kept", Telemetry{UIEnabled: &enabled}, true},
+		{"false switches the pages off", Telemetry{UIEnabled: &disabled}, false},
+	}
+	for _, c := range cases {
+		if got := c.tel.UIOn(); got != c.want {
+			t.Errorf("%s: UIOn() = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
