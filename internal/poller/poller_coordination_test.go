@@ -712,6 +712,74 @@ func TestLookupAlertsUnknownTarget(t *testing.T) {
 	}
 }
 
+// TestLookupAlertsOwnerSnapshotContract pins the lookup contract around a
+// loss by driving the worker directly (no Run, no races): an owner answers
+// from its published snapshot without I/O, but once the loss completed -
+// Lost plus the clearAfterLoss of the target goroutine, run here on its own
+// goroutine like in production - the lookup must fetch fresh from
+// Alertmanager. The post-loss empty snapshot must never be handed out as an
+// owner answer: a fingerprint create through it would answer 404 although
+// Alertmanager reports the alert.
+func TestLookupAlertsOwnerSnapshotContract(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]alertmanager.Alert{mkAlert("fp-live")})
+	}))
+	t.Cleanup(srv.Close)
+
+	cfgTarget := testTarget("billing", time.Minute, srv.URL)
+	p, err := New(Options{Config: testConfig(state.ModeClassic, 2, cfgTarget), Coordinated: true})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	w, ok := p.worker("billing")
+	if !ok {
+		t.Fatal("worker billing not found")
+	}
+
+	// The loss shape from the defect report: owned with the empty snapshot
+	// the clearing produces, then the full loss completes.
+	w.acquire()
+	empty := []alertmanager.Alert{}
+	w.alerts.Store(&empty)
+	p.Lost("billing")
+	cleared := make(chan struct{})
+	go func() {
+		defer close(cleared)
+		w.clearAfterLoss(p)
+	}()
+	<-cleared
+
+	alerts, ok, err := p.LookupAlerts(context.Background(), "billing")
+	if err != nil || !ok {
+		t.Fatalf("post-loss lookup = %v, %v, %v; want the fresh fetch without error", alerts, ok, err)
+	}
+	if len(alerts) != 1 || alerts[0].Fingerprint != "fp-live" {
+		t.Fatalf("post-loss lookup = %v, want the alert Alertmanager serves", alerts)
+	}
+	if n := requests.Load(); n != 1 {
+		t.Fatalf("the post-loss lookup made %d requests, want exactly the one fetch", n)
+	}
+
+	// The reverse: a live owner with a stored snapshot answers from it and
+	// never reaches Alertmanager.
+	published := []alertmanager.Alert{mkAlert("fp-published")}
+	w.acquire()
+	w.alerts.Store(&published)
+	alerts, ok, err = p.LookupAlerts(context.Background(), "billing")
+	if err != nil || !ok {
+		t.Fatalf("owner lookup = %v, %v, %v; want the snapshot without error", alerts, ok, err)
+	}
+	if len(alerts) != 1 || alerts[0].Fingerprint != "fp-published" {
+		t.Fatalf("owner lookup = %v, want the published snapshot", alerts)
+	}
+	if n := requests.Load(); n != 1 {
+		t.Fatalf("the owner lookup made %d - 1 new requests, want none", n-1)
+	}
+}
+
 func TestLookupAlertsConcurrentNonOwner(t *testing.T) {
 	stub := newStubAM(t)
 	stub.setAlerts(mkAlert("fp-1"), mkAlert("fp-2"))

@@ -535,13 +535,26 @@ func (p *Poller) Client(target string) (*alertmanager.Client, bool) {
 // of the target is unreachable (the handler maps it to an upstream
 // answer); an unknown target reports false with no error. The lookup never
 // touches the tracker or the published snapshots.
+//
+// The ownership flag and the snapshot pointer are read together under the
+// worker mutex, so an owner answer is never the post-loss empty snapshot:
+// a loss that completed before the read has already flipped the flag and
+// the lookup takes the fetch path, while a loss that completes after it
+// cannot erase the snapshot the caller just read. Holding w.mu for the two
+// reads never blocks anyone: the snapshot stores are atomic pointers
+// outside the mutex, and the target goroutine takes w.mu only for flag and
+// handle updates.
 func (p *Poller) LookupAlerts(ctx context.Context, target string) ([]alertmanager.Alert, bool, error) {
 	w, ok := p.worker(target)
 	if !ok {
 		return nil, false, nil
 	}
-	if w.Owns() {
-		return *w.alerts.Load(), true, nil
+	w.mu.Lock()
+	owned := w.owned
+	snapshot := w.alerts.Load()
+	w.mu.Unlock()
+	if owned && snapshot != nil {
+		return *snapshot, true, nil
 	}
 	result, err := w.client.Alerts(ctx)
 	if err != nil {
