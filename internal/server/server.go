@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/BigKAA/amrelay/internal/status"
 )
 
 const (
@@ -42,6 +44,11 @@ type TelemetryOptions struct {
 	CertFile string       // optional TLS certificate
 	KeyFile  string       // optional TLS key
 	Logger   *slog.Logger // receives server errors; nil uses slog.Default()
+	// Collector is the status collector whose gauges the server exposes on
+	// /metrics (FR-O1). nil keeps the constructor dependency-free: the
+	// probes and the Go and process metrics work without it, and the status
+	// endpoints answer with empty data.
+	Collector *status.Collector
 }
 
 // Telemetry is the independent telemetry HTTP server: /healthz, /readyz and
@@ -72,6 +79,11 @@ func NewTelemetry(opts TelemetryOptions) (*Telemetry, error) {
 	mux.HandleFunc("GET /healthz", handleHealthz)
 	mux.HandleFunc("GET /readyz", handleReadyz(opts.Ready))
 	mux.Handle("GET /metrics", registryMetricsHandler(registry))
+	if opts.Collector != nil {
+		// The status gauges (FR-O1) read the collector's snapshot at scrape
+		// time; a nil collector keeps the constructor dependency-free.
+		registry.MustRegister(newStatusCollector(opts.Collector))
+	}
 
 	return &Telemetry{
 		server:   newHTTPServer(mux, opts.Logger),
