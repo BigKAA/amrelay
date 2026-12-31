@@ -408,7 +408,10 @@ func (p *Poller) Acquired(target string) {
 // running ownership session is cancelled, an in-flight poll returns at once
 // and records nothing, and the target goroutine clears the state and waits
 // for the next Acquired. It is safe to call from any goroutine, returns at
-// once, never blocks, and is idempotent. Unknown targets are no-ops.
+// once, never blocks, and is idempotent. Unknown targets are no-ops. In
+// standalone mode (Options.Coordinated false) it is a no-op: the standalone
+// poller owns every target from construction and no coordinator exists that
+// could revoke it.
 func (p *Poller) Lost(target string) {
 	w, ok := p.worker(target)
 	if !ok {
@@ -447,12 +450,14 @@ func (w *targetWorker) acquire() {
 // session, so an in-flight poll returns at once and records nothing. When no
 // session runs (the grant has not been picked up yet, or the goroutine is
 // between sessions) there is nothing to cancel: the goroutine observes
-// owned=false on its next pass.
+// owned=false on its next pass. In standalone mode it is a no-op: the
+// standalone poller owns every target from construction and no coordinator
+// exists that could revoke it, so a stray Lost must not flip the ownership.
 func (w *targetWorker) lose() {
 	w.mu.Lock()
-	if !w.owned {
+	if !w.owned || !w.coordinated {
 		w.mu.Unlock()
-		return // idempotent
+		return // idempotent; standalone never loses
 	}
 	w.owned = false
 	cancel := w.sessionCancel

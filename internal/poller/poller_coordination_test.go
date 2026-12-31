@@ -495,8 +495,43 @@ func TestLostBetweenOwnershipReadAndRegistration(t *testing.T) {
 	waitStatus(t, p, "billing", func(s Status) bool { return s.Owned && s.Firing == 1 })
 }
 
-func TestOwnsUnknownTargetIsFalse(t *testing.T) {
+func TestStandaloneLostIsNoOp(t *testing.T) {
+	// The standalone poller owns every target from construction and no
+	// coordinator exists; a stray Lost (a wiring that shares one hook set
+	// between modes, say) must not flip the ownership or stop the polling.
 	stub := newStubAM(t)
+	stub.setAlerts(mkAlert("fp-1"))
+	p, _, logs, stop := coordinatedPoller(t, testConfig(state.ModeClassic, 2, testTarget("billing", 20*time.Millisecond, stub.url())), func(o *Options) {
+		o.Coordinated = false
+	})
+	defer stop()
+
+	waitStatus(t, p, "billing", func(s Status) bool { return s.Owned && s.Firing == 1 })
+
+	// The loop keeps polling after the Lost call: wait for a new request to
+	// reach the stub.
+	p.Lost("billing")
+	n0 := stub.requests()
+	deadline := time.Now().Add(5 * time.Second)
+	for stub.requests() == n0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the standalone poll loop stopped polling after a Lost")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !p.Owns("billing") {
+		t.Error("Owns(billing) = false in standalone mode after Lost")
+	}
+	s := findStatus(t, p, "billing")
+	if !s.Owned || s.Firing != 1 {
+		t.Errorf("status = %+v, want owned with the alert still counted", s)
+	}
+	if logs.has(slog.LevelWarn, "ownership lost; target state cleared") {
+		t.Error("the stray Lost must not log the loss")
+	}
+}
+
+func TestOwnsUnknownTargetIsFalse(t *testing.T) {	stub := newStubAM(t)
 	for _, coordinated := range []bool{false, true} {
 		t.Run(map[bool]string{false: "standalone", true: "coordinated"}[coordinated], func(t *testing.T) {
 			p, err := New(Options{Config: testConfig(state.ModeClassic, 2, testTarget("billing", time.Minute, stub.url())), Coordinated: coordinated})
