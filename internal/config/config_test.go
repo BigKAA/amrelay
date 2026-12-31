@@ -3,11 +3,13 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -1073,4 +1075,54 @@ func TestTelemetryUIOn(t *testing.T) {
 			t.Errorf("%s: UIOn() = %v, want %v", c.name, got, c.want)
 		}
 	}
+}
+
+// The decode error sanitizer keeps document values out of the load error:
+// the message reaches stderr before the redacting logger exists, and
+// yaml.v3 quotes the offending scalar after its type tag, so a scalar
+// where a list or mapping is expected would otherwise echo a misplaced
+// secret.
+func TestDecodeYAMLSanitizesError(t *testing.T) {
+	t.Run("scalar where a list is expected", func(t *testing.T) {
+		var dst struct {
+			Tokens []string `yaml:"tokens"`
+		}
+		err := decodeYAML([]byte("tokens: tok3nAbC9\n"), &dst)
+		if err == nil {
+			t.Fatal("a scalar decoded into a list without an error")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "tok3nAbC9") {
+			t.Fatalf("decode error leaks the scalar value:\n%s", msg)
+		}
+		if !strings.Contains(msg, "!!str `<redacted>`") {
+			t.Errorf("decode error carries no redacted marker:\n%s", msg)
+		}
+		if !strings.Contains(msg, "line 1") {
+			t.Errorf("decode error lost the line information:\n%s", msg)
+		}
+	})
+
+	t.Run("problem lines are capped and control-free", func(t *testing.T) {
+		te := &yaml.TypeError{Errors: []string{
+			"line 1: field " + strings.Repeat("a", 300) + " not found in type config.Config",
+			"line 2: field bad\x07key not found in type config.Config",
+		}}
+		if got := sanitizeDecodeError(te); got != error(te) {
+			t.Fatalf("sanitizeDecodeError returned another error: %v", got)
+		}
+		if runes := utf8.RuneCountInString(te.Errors[0]); runes > maxDecodeErrorRunes {
+			t.Errorf("long problem line still %d runes, want at most %d", runes, maxDecodeErrorRunes)
+		}
+		if strings.ContainsFunc(te.Errors[1], isControlRune) {
+			t.Errorf("problem line still carries a control character: %q", te.Errors[1])
+		}
+	})
+
+	t.Run("parse errors pass through unchanged", func(t *testing.T) {
+		plain := errors.New("yaml: line 1: did not find expected key")
+		if got := sanitizeDecodeError(plain); got != plain {
+			t.Errorf("sanitizeDecodeError rewrote a parse error: %v", got)
+		}
+	})
 }

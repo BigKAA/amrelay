@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -310,9 +311,50 @@ func decodeYAML(data []byte, dst any) error {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
-		return err
+		return sanitizeDecodeError(err)
 	}
 	return nil
+}
+
+// maxDecodeErrorRunes caps every problem line of a decode error. The line is
+// printed to stderr before the redacting logger exists; a longer text has no
+// diagnostic value and only gives a misplaced value room to leak.
+const maxDecodeErrorRunes = 200
+
+// decodeValuePattern matches the scalar yaml.v3 quotes after a type tag in a
+// TypeError line: "cannot unmarshal !!str `v1-tok...` into []config.Target".
+// The tag is captured, so the replacement keeps it.
+var decodeValuePattern = regexp.MustCompile(`(!![A-Za-z0-9]+) ` + "`" + `[^` + "`" + `]*` + "`")
+
+// sanitizeDecodeError rewrites a yaml.v3 decode error so it never carries a
+// document value. The library echoes the offending scalar after its type tag
+// (a scalar where a list is expected puts the first characters of a
+// misplaced bearer token into the message) and unknown-field lines echo the
+// raw key; the load error is printed to stderr before the redacting logger
+// exists, so the value fragments are replaced by <redacted>, control
+// characters are stripped and every problem line is capped. The line
+// information stays for the diagnosis. Only *yaml.TypeError carries document
+// content - parse errors quote structure, not values - so the other kinds
+// pass through unchanged.
+func sanitizeDecodeError(err error) error {
+	var te *yaml.TypeError
+	if !errors.As(err, &te) {
+		return err
+	}
+	for i, line := range te.Errors {
+		line = decodeValuePattern.ReplaceAllString(line, "$1 `"+RedactedMarker+"`")
+		line = strings.Map(func(r rune) rune {
+			if isControlRune(r) {
+				return -1
+			}
+			return r
+		}, line)
+		if runes := []rune(line); len(runes) > maxDecodeErrorRunes {
+			line = string(runes[:maxDecodeErrorRunes])
+		}
+		te.Errors[i] = line
+	}
+	return err
 }
 
 // applyEnv overrides scalar settings from AMRELAY_* environment variables.

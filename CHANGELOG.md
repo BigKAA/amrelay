@@ -361,3 +361,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   problem reports passes through the credential mask, including the
   wrong-shape case `admin:secret@host` where `url.Parse` reports no
   userinfo, so a password in a miswritten URL cannot reach stderr
+- yaml decode errors never quote the document value they failed on: the
+  scalar is replaced by `<redacted>` and every problem line is stripped of
+  control characters and capped at 200 runes, so a misplaced secret cannot
+  reach stderr before the redacting logger exists
