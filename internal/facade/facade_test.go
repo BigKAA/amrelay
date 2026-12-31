@@ -511,3 +511,22 @@ func TestFacadeNewRejectsBadOptions(t *testing.T) {
 		t.Errorf("nil poller error = %v, want the poller requirement", err)
 	}
 }
+
+// TestFacadeRequestsFamilyHiddenUntilFirstRequest pins the lazy exposition
+// of the facade request counter: the target x method x route x code label
+// space is created on first use, so a handler that has answered nothing yet
+// emits no amrelay_facade_requests_total output at all. The end-to-end QA
+// stand observed exactly this on a fresh container: the family appears in
+// /metrics only after the first forwarded request.
+func TestFacadeRequestsFamilyHiddenUntilFirstRequest(t *testing.T) {
+	hs := newHarness(t)
+	families, err := hs.reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() == MetricRequestsTotal {
+			t.Errorf("%s is exposed before the first request, want no output until a series is created", mf.GetName())
+		}
+	}
+}
