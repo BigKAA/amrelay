@@ -28,6 +28,12 @@
 // buffered whole, so an unbounded upstream width could multiply that memory
 // without a ceiling; an over-limit request answers 503 immediately and is
 // not audited.
+//
+// Replica coordination: the facade is stateless and forwards on EVERY
+// replica, writes included (FR-H2). A silence write goes straight to
+// Alertmanager, and whichever replica owns the target picks the change up
+// on its next poll - there is no owner-only path to route through and no
+// state to move.
 package facade
 
 import (
