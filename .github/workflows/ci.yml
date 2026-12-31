@@ -90,3 +90,17 @@ jobs:
             VERSION=dev
             COMMIT=${{ steps.stamps.outputs.commit }}
             BUILD_DATE=${{ steps.stamps.outputs.build_date }}
+
+  helm-lint:
+    name: Helm lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # HELM_IMAGE forces the test script into docker mode, so lint and the
+      # template matrix run with the pinned alpine/helm version.
+      - name: Lint and template the chart
+        env:
+          HELM_IMAGE: alpine/helm:3.16.4
+        run: sh charts/amrelay/test.sh
