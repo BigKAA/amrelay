@@ -31,10 +31,13 @@ func newCoordinatedHarness(t *testing.T, urls ...string) *harness {
 		targetURLs = urls
 	}
 	target := config.Target{
-		Name:         "billing",
-		URLs:         targetURLs,
-		Timeout:      config.Duration{Duration: 2 * time.Second},
-		PollInterval: config.Duration{Duration: 20 * time.Millisecond},
+		Name:    "billing",
+		URLs:    targetURLs,
+		Timeout: config.Duration{Duration: 2 * time.Second},
+		// A minute interval keeps the request counting deterministic: the
+		// ownership grant polls immediately, the ticker never fires during
+		// a test.
+		PollInterval: config.Duration{Duration: time.Minute},
 	}
 	cfg := &config.Config{
 		Mode:         state.ModeFork,
