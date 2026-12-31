@@ -210,8 +210,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   release as `target released` at Info, while a Lease lost to failed
   renewals is `target lost` at Warn; a crash hands the target to another
   replica within `lease_duration` plus up to 2.2 x `lease_duration` / 3 of
-  jittered retry delay (client-go's acquire loop sleeps between one retry
-  period and 1.2 times that). While a replica does not own a target it
+  jittered retry delay (client-go's acquire loop sleeps between one and 2.2
+  retry periods). While a replica does not own a target it
   keeps serving the silence API and the facade. In `k8s` mode readiness
   waits for the Kubernetes API to answer and stays ready afterwards, even
   when the API becomes unreachable later - readiness gates the startup,
