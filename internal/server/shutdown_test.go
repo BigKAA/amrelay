@@ -245,9 +245,11 @@ func TestTelemetryShutdownLetsInFlightFinishAndClosesListener(t *testing.T) {
 // never finishes makes Shutdown return the context error when the wait
 // expires, and the listener stays closed.
 func TestTelemetryShutdownHonorsBoundedWait(t *testing.T) {
+	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	tel := newTelemetry(t, TelemetryOptions{Listen: "127.0.0.1:0", Ready: func() bool { return true }})
 	tel.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		started <- struct{}{}
 		<-release
 		w.WriteHeader(http.StatusOK)
 	})
@@ -262,10 +264,15 @@ func TestTelemetryShutdownHonorsBoundedWait(t *testing.T) {
 			_ = resp.Body.Close()
 		}
 	}()
-	// Give the request time to reach the handler before the budget starts:
-	// a refused connection would make Shutdown return nil for the wrong
-	// reason (nothing in flight).
-	time.Sleep(150 * time.Millisecond)
+	// Wait until the request is parked inside the handler before the budget
+	// starts: a refused connection would make Shutdown return nil for the
+	// wrong reason (nothing in flight), and a fixed sleep would flake under
+	// load when the request is still on its way.
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the in-flight request never reached the handler")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
