@@ -34,9 +34,14 @@ func registerStatusRoutes(mux *http.ServeMux, opts TelemetryOptions) {
 	mux.HandleFunc("/api/v1/status/", handleStatusUnknown)
 }
 
-// requireGet answers 405 in the envelope for every method but GET.
+// requireGet allows GET and HEAD and answers 405 in the envelope for every
+// other method. HEAD follows the Prometheus API style: the handler runs as
+// for GET and net/http drops the answer body, so a HEAD probe gets the same
+// status code and headers (content type, content length) without the
+// payload. The Allow header of the 405 stays GET, matching what the mux
+// itself answers for its GET-only patterns, which accept HEAD the same way.
 func requireGet(w http.ResponseWriter, r *http.Request) bool {
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		return true
 	}
 	promapi.MethodNotAllowed(w, http.MethodGet)

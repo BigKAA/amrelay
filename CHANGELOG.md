@@ -274,9 +274,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `error` when any target's last delivery attempt failed, `ok`
   otherwise); `GET /api/v1/status/buildinfo` - version, commit, build
   date, Go version. All four answer the
-  `{"status":"success","data":...}` envelope; an unknown path under the
-  prefix answers 404 `not_found` and a wrong method 405
-  `method_not_allowed` with `Allow: GET`. The telemetry server stays
+  `{"status":"success","data":...}` envelope; HEAD answers like GET with
+  the GET headers and no body, in the Prometheus API style; an unknown
+  path under the prefix answers 404 `not_found` regardless of the method,
+  and a wrong method on a real endpoint answers 405 `method_not_allowed`
+  with `Allow: GET`. The telemetry server stays
   unauthenticated by design and must not be published through an Ingress
 - `amrelay version` prints the commit, the build date and the Go version
   next to the version (unset stamps print `unknown`). The Dockerfile

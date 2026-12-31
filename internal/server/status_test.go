@@ -222,6 +222,36 @@ func TestStatusEndpointErrors(t *testing.T) {
 	}
 }
 
+// HEAD answers like GET in the Prometheus API style: the same status code
+// and headers with an empty body, so a probe can check the endpoints
+// without downloading the payload.
+func TestStatusEndpointsAnswerHeadLikeGet(t *testing.T) {
+	tel := newStatusTelemetry(t)
+	base := "http://" + hostPort(tel.Addr())
+
+	for _, path := range []string{
+		"/api/v1/status/config",
+		"/api/v1/status/targets",
+		"/api/v1/status/runtimeinfo",
+		"/api/v1/status/buildinfo",
+	} {
+		_, _, getHeader := requestOnce(t, plainClient(), http.MethodGet, base+path)
+		code, body, header := requestOnce(t, plainClient(), http.MethodHead, base+path)
+		if code != http.StatusOK {
+			t.Errorf("HEAD %s = %d, want 200 like GET", path, code)
+		}
+		if body != "" {
+			t.Errorf("HEAD %s carried a body of %d bytes, want none", path, len(body))
+		}
+		if got := header.Get("Content-Type"); got != getHeader.Get("Content-Type") {
+			t.Errorf("HEAD %s content type = %q, want the GET value %q", path, got, getHeader.Get("Content-Type"))
+		}
+		if got, want := header.Get("Content-Length"), getHeader.Get("Content-Length"); got != want {
+			t.Errorf("HEAD %s content length = %q, want the GET value %q", path, got, want)
+		}
+	}
+}
+
 // envelope405 is the subset of the 405 answer the test pins.
 type envelope405 struct {
 	Status    string `json:"status"`
