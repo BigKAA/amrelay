@@ -257,6 +257,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The dispatcher status could show a fresh counter next to the bookkeeping of
   an earlier delivery (`LastSend`, `LastError`) when a reader was preempted
   between its two reads
+- An all-down poll error carried the upstream URL with its query and the
+  configured filter into the 502 bodies of the non-owner silence lookups and
+  the logs: the endpoint error was wrapped as text, so the transport error
+  rendering could not drop the query
 
 ### Security
 

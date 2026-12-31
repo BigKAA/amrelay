@@ -244,8 +244,12 @@ func (c *Client) Alerts(ctx context.Context) (*Result, error) {
 		}
 	}
 	// Wrap the first endpoint error so the operator sees why the target is
-	// unreachable; errors.Is(err, ErrAllDown) still matches.
-	return result, fmt.Errorf("%w: %s", ErrAllDown, endpoints[0].Err)
+	// unreachable and errors.Is(err, ErrAllDown) still matches; the second
+	// %w keeps the cause in the chain, so TransportErrorText finds the
+	// *url.Error of the transport failure and drops its query (with the
+	// configured filter in it) instead of rendering the raw text - the same
+	// shape singleRequest returns for the single-request operations.
+	return result, fmt.Errorf("%w: %w", ErrAllDown, endpoints[0].Err)
 }
 
 // fetchAlerts performs one GET /api/v2/alerts against one base URL.

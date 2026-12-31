@@ -4,11 +4,13 @@
 package alertmanager
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTransportErrorTextDropsQuery(t *testing.T) {
@@ -93,5 +95,44 @@ func TestTransportErrorTextCap(t *testing.T) {
 	}
 	if !strings.HasPrefix(got, "Get http://am.example:9093/api/v2/alerts: ") {
 		t.Errorf("TransportErrorText() = %q, want the prefix intact under the cap", got)
+	}
+}
+
+// TestAlertsAllDownErrorKeepsURLErrorInChain pins the error chain of an
+// all-down poll against real transport failures: Alerts wraps the first
+// endpoint error with %w, so the *url.Error stays reachable through
+// errors.As and TransportErrorText - the text that reaches the 502 bodies
+// of the non-owner silence lookups and the logs - drops the query, in which
+// the configured filter value travels.
+func TestAlertsAllDownErrorKeepsURLErrorInChain(t *testing.T) {
+	const filter = `team="ops"`
+	c := mustClient(t, Options{
+		URLs:    []string{deadURL(t), deadURL(t)},
+		Timeout: 2 * time.Second,
+		Filter:  filter,
+	})
+	_, err := c.Alerts(context.Background())
+	if !errors.Is(err, ErrAllDown) {
+		t.Fatalf("Alerts error = %v, want ErrAllDown", err)
+	}
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		t.Fatalf("Alerts error = %v, want it to unwrap to *url.Error, so TransportErrorText can drop the query", err)
+	}
+
+	rendered := TransportErrorText(err)
+	if strings.Contains(rendered, "?") {
+		t.Errorf("TransportErrorText() = %q, want the query kept out", rendered)
+	}
+	for _, forbidden := range []string{filter, "filter="} {
+		if strings.Contains(rendered, forbidden) {
+			t.Errorf("TransportErrorText() = %q leaks %q", rendered, forbidden)
+		}
+	}
+	if !strings.HasPrefix(rendered, "Get ") {
+		t.Errorf("TransportErrorText() = %q, want the method of the url.Error as the prefix", rendered)
+	}
+	if !strings.Contains(rendered, alertsPath) {
+		t.Errorf("TransportErrorText() = %q, want the request path kept", rendered)
 	}
 }

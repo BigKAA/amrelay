@@ -256,29 +256,11 @@ func TestQAPollerOwnershipStorm(t *testing.T) {
 // TestQALookupCancelledMidFetchCarriesNoQuery pins the non-owner lookup on a
 // cancelled request context: the call returns an error, the error is the
 // all-down error, and the TransportErrorText rendering of it - the text that
-// reaches answer bodies, logs and audit records - carries no URL query.
-//
-// The transport-text half of this test is DISABLED as defect evidence (the
-// fix pass removes the Skip): internal/alertmanager/client.go, Alerts,
-// wraps the endpoint error with %s instead of %w
-//
-//	return result, fmt.Errorf("%w: %s", ErrAllDown, endpoints[0].Err)
-//
-// so the *url.Error never enters the error chain. errors.As in
-// TransportErrorText (transport_error.go) therefore finds no *url.Error, and
-// the fallback renders the raw text - including the full upstream URL with
-// its query:
-//
-//	alertmanager: all urls are down: Get "http://host/api/v2/alerts?active=true&inhibited=true&silenced=true": context canceled
-//
-// Reproduction: a coordinated poller that does not own the target, a stub
-// that blocks until the request context is done, cancel the lookup context
-// mid-fetch, render the error with TransportErrorText. The query reaches the
-// 502 bodies of GET /api/v1/targets/{target}/alerts and the non-owner
-// fingerprint create (silences list.go writeUpstreamError -> line 117), for
-// a target with a configured filter also the caller-facing filter value.
-// The fix mirrors singleRequest (client.go, "fmt.Errorf("%w: %w", ...)",
-// which the existing transport-error tests already pin).
+// reaches answer bodies, logs and audit records - carries no URL query. The
+// Alerts wrapper keeps the endpoint *url.Error in the chain (wrapped with
+// %w, mirroring singleRequest), so errors.As in TransportErrorText finds it
+// and drops the query; a configured filter value travels in that query and
+// must stay out of the rendered text the same way.
 func TestQALookupCancelledMidFetchCarriesNoQuery(t *testing.T) {
 	arrived := make(chan struct{}, 1)
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -323,12 +305,7 @@ func TestQALookupCancelledMidFetchCarriesNoQuery(t *testing.T) {
 		}
 		rendered := alertmanager.TransportErrorText(err)
 		if strings.Contains(rendered, "?") {
-			// Defect evidence: the *url.Error of the Alerts fetch path never
-			// enters the error chain (wrapped as text with %s, see the file
-			// comment), so the TransportErrorText discipline cannot drop the
-			// query. Disabled until the fix pass; reaching the end of this
-			// test without the skip IS the acceptance check for that fix.
-			t.Skipf("known defect (evidence test): the rendered transport error carries the URL query: %q", rendered)
+			t.Fatalf("the rendered transport error carries the URL query: %q", rendered)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("LookupAlerts did not return within 5s of the cancellation")
