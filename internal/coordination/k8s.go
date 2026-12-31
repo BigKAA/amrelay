@@ -186,13 +186,15 @@ func newK8sCoordinator(opts Options, logger *slog.Logger, identity string) (Coor
 		}
 		// The discovery ping carries no context in client-go, so the
 		// per-attempt timeout of the channel probe is enforced by the
-		// client's request timeout. The bound follows the retry period, not
+		// client's request timeout, and the bound is one retry period, not
 		// the renew deadline: one hung request must not consume the whole
 		// renew window, or the elector's retry within that window would
 		// never run - with the retry-period bound two attempts fit into one
-		// renew window. The release after a loss keeps its own RenewDeadline
-		// budget inside client-go, and a hanging API server cannot pile up
-		// ping attempts forever either way.
+		// renew window. The same bound covers the release after a loss:
+		// client-go releases the Lease with a Get plus an Update, each
+		// fitting into one retry-period request timeout, so the release
+		// fits into the 2 x D/3 renew deadline even when the API server
+		// answers slowly.
 		restCfg.Timeout = retryDur
 		client, err = kubernetes.NewForConfig(restCfg)
 		if err != nil {
@@ -317,8 +319,8 @@ func (c *k8sCoordinator) Run(ctx context.Context) {
 // the first success the channel counts as established (Ready, Connected
 // hook) and the electors may start. Failures log at Warn once and at Debug
 // afterwards, so an API server that comes up late cannot flood the log.
-// The call itself is bounded by the client's request timeout (the renew
-// deadline); an injected client is expected to answer promptly.
+// One attempt is bounded by the client's request timeout (one retry
+// period); an injected client is expected to answer promptly.
 func (c *k8sCoordinator) connectChannel(ctx context.Context) {
 	warned := false
 	for ctx.Err() == nil {
