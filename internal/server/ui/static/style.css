@@ -202,9 +202,12 @@ tbody tr:hover {
   white-space: pre;
 }
 
-/* Badges, in the style of the Prometheus targets page. */
+/* Badges, in the style of the Prometheus targets page. The badge never
+ * wraps: inside the endpoints cell (white-space: normal, a long URL next to
+ * it) a wrapping badge collapsed to one letter per line. */
 .badge {
   display: inline-block;
+  white-space: nowrap;
   padding: 1px 8px;
   border-radius: 10px;
   font-size: 12px;
