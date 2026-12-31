@@ -109,6 +109,21 @@ The telemetry server (default `:8081`) serves four Prometheus API style endpoint
 
 The telemetry server is unauthenticated by design: it serves metrics, probes and status data only, and must not be published through an Ingress or any other public entry point. `telemetry.ui_enabled: false` switches off only the WEB UI pages; the status endpoints and the metrics stay.
 
+### WEB UI
+
+The telemetry server serves a small read-only WEB UI in the style of the Prometheus and VictoriaMetrics `/targets` and `/config` pages:
+
+- `/` - the Alertmanager connections: per target every URL with its `up`/`down`/`unknown` state, the time and duration of the last poll, the last error, the ownership flag, the firing and suppressed alert counts, the sent/failed/dropped event counters, the queue depth, the last send time and the last reconciliation result. There is no alert list - the alert views live on the API server.
+- `/config` - the effective configuration as YAML; the server redacts every secret, and `*_file` paths stay visible.
+- The page header carries the common facts: relay mode, version, uptime, the Keep address with its connection state and the coordination description.
+
+The pages refresh themselves every `telemetry.refresh_interval` (default 5 s) while the tab is visible; a refresh missed in a hidden tab happens at once when it becomes visible again, and a failed refresh shows a banner while the last data stays on screen.
+
+HTML, CSS and JavaScript are embedded in the binary - no CDN, no frontend build step - so the UI works in an isolated network. The UI is strictly read-only and carries no authentication: the telemetry server is unauthenticated by design, so keep it off the public internet and do not publish it through an Ingress. Two settings control it:
+
+- `telemetry.ui_enabled` (default `true`) - `false` switches the pages off; the status endpoints and the metrics stay;
+- `telemetry.refresh_interval` (default `5s`) - the auto-refresh period of the pages.
+
 ## Status
 
 In development, no release yet.

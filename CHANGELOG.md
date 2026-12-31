@@ -283,6 +283,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   takes `COMMIT` and `BUILD_DATE` build args; `make docker` and
   `make docker-load` fill them from git and the UTC clock, and the CI
   image build passes the short sha and the UTC build time
+- A built-in read-only WEB UI on the telemetry server, in the style of
+  the Prometheus and VictoriaMetrics `/targets` and `/config` pages:
+  `/` shows the Alertmanager connections - per target every URL with its
+  `up`/`down`/`unknown` state, the time and duration of the last poll,
+  the last error, the ownership flag, the firing and suppressed alert
+  counts, the sent/failed/dropped event counters, the queue depth, the
+  last send time and the last reconciliation result (no alert list);
+  `/config` shows the effective configuration with every secret redacted
+  by the server and the `*_file` paths visible. The page header carries
+  the mode, the version, the uptime, the Keep address with its
+  connection state and the coordination description. The pages refresh
+  themselves every `telemetry.refresh_interval` (default 5 s) while the
+  tab is visible. HTML, CSS and JavaScript are embedded in the binary
+  (`go:embed`, no CDN, no frontend build step), so the UI works in an
+  isolated network. The UI is strictly read-only: write operations live
+  on the authenticated API server. Every response carries strict
+  security headers (`Content-Security-Policy` without `unsafe-inline`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`),
+  and the page script renders every dynamic value through `textContent`,
+  so upstream error texts can never run as markup.
+  `telemetry.ui_enabled` (default `true`) switches the pages off; the
+  status endpoints and the metrics stay
 
 ### Changed
 
