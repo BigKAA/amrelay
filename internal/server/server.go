@@ -45,10 +45,15 @@ type TelemetryOptions struct {
 	KeyFile  string       // optional TLS key
 	Logger   *slog.Logger // receives server errors; nil uses slog.Default()
 	// Collector is the status collector whose gauges the server exposes on
-	// /metrics (FR-O1). nil keeps the constructor dependency-free: the
-	// probes and the Go and process metrics work without it, and the status
-	// endpoints answer with empty data.
+	// /metrics (FR-O1) and whose snapshots the status endpoints serve
+	// (FR-O4). nil keeps the constructor dependency-free: the probes and
+	// the Go and process metrics work without it, and the status endpoints
+	// answer with empty data.
 	Collector *status.Collector
+	// ConfigYAML is the effective configuration rendered once at startup
+	// with every secret replaced by <redacted>; /api/v1/status/config
+	// serves it as data.yaml.
+	ConfigYAML string
 }
 
 // Telemetry is the independent telemetry HTTP server: /healthz, /readyz and
@@ -84,6 +89,7 @@ func NewTelemetry(opts TelemetryOptions) (*Telemetry, error) {
 		// time; a nil collector keeps the constructor dependency-free.
 		registry.MustRegister(newStatusCollector(opts.Collector))
 	}
+	registerStatusRoutes(mux, opts)
 
 	return &Telemetry{
 		server:   newHTTPServer(mux, opts.Logger),
