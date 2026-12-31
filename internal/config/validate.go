@@ -140,12 +140,27 @@ func (c *Config) reconcileProblems() []string {
 	return p
 }
 
+// maxCoordinationIdentityLength bounds coordination.identity: Kubernetes
+// truncates the Lease holderIdentity at this length, so a longer identity
+// would be silently shortened and could collide with another replica.
+const maxCoordinationIdentityLength = 128
+
 // coordinationProblems validates the coordination section.
 func (c *Config) coordinationProblems() []string {
 	var p []string
 	coord := c.Coordination
 	if !oneOf(coord.Type, coordinationTypes) {
 		p = append(p, fmt.Sprintf("coordination.type must be one of %s, got %q", joinOr(coordinationTypes), coord.Type))
+	}
+	if coord.Identity != "" {
+		if len(coord.Identity) > maxCoordinationIdentityLength {
+			p = append(p, fmt.Sprintf("coordination.identity must be at most %d characters, got %d", maxCoordinationIdentityLength, len(coord.Identity)))
+		}
+		if strings.ContainsFunc(coord.Identity, isControlRune) {
+			// The identity is not echoed: control characters in it could
+			// smuggle log or metric label injections.
+			p = append(p, "coordination.identity must not contain control characters")
+		}
 	}
 	if !positive(coord.LeaseDuration) {
 		p = append(p, fmt.Sprintf("coordination.lease_duration must be positive, got %s", coord.LeaseDuration))
@@ -160,6 +175,9 @@ func (c *Config) coordinationProblems() []string {
 	}
 	return p
 }
+
+// isControlRune reports whether r is a control character (C0 and DEL).
+func isControlRune(r rune) bool { return r < 0x20 || r == 0x7f }
 
 // serverProblems validates the api and telemetry server sections.
 func (c *Config) serverProblems() []string {

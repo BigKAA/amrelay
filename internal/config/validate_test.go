@@ -100,6 +100,9 @@ func TestValidateProblems(t *testing.T) {
 			c.Targets[0].Keep.ProviderID = ""
 		}, "provider_id"},
 		{"bad coordination type", func(c *Config) { c.Coordination.Type = "raft" }, "coordination"},
+		{"identity too long", func(c *Config) { c.Coordination.Identity = strings.Repeat("a", 129) }, "at most 128 characters"},
+		{"identity with control character", func(c *Config) { c.Coordination.Identity = "replica\n1" }, "control characters"},
+		{"identity with DEL", func(c *Config) { c.Coordination.Identity = "repl\x7fa" }, "control characters"},
 		{"zero lease duration", func(c *Config) { c.Coordination.LeaseDuration = Duration{} }, "lease_duration"},
 		{"static without shard count", func(c *Config) { c.Coordination.Type = "static" }, "shard_count"},
 		{"static shard index out of range", func(c *Config) {
@@ -208,6 +211,14 @@ func TestValidateValidVariants(t *testing.T) {
 		cfg.Coordination.ShardCount = 4
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("static coordination rejected: %v", err)
+		}
+	})
+
+	t.Run("identity at the length limit", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.Coordination.Identity = strings.Repeat("a", 128)
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("128 character identity rejected: %v", err)
 		}
 	})
 
