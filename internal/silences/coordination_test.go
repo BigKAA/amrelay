@@ -24,6 +24,13 @@ import (
 // the owner role inside a test. The optional urls replace the stub URL (a
 // dead upstream, for the failure paths).
 func newCoordinatedHarness(t *testing.T, urls ...string) *harness {
+	return newCoordinatedHarnessWithOptions(t, nil, urls...)
+}
+
+// newCoordinatedHarnessWithOptions is newCoordinatedHarness with handler
+// Options tweaks applied before the handler is built (test knob: the shared
+// limiter).
+func newCoordinatedHarnessWithOptions(t *testing.T, apply func(*Options), urls ...string) *harness {
 	t.Helper()
 	am := newAMStub(t)
 	targetURLs := []string{am.url()}
@@ -49,7 +56,11 @@ func newCoordinatedHarness(t *testing.T, urls ...string) *harness {
 	if err != nil {
 		t.Fatalf("poller.New: %v", err)
 	}
-	h, err := New(Options{Poller: p, Logger: testLogger(), Now: func() time.Time { return testNow }})
+	opts := Options{Poller: p, Logger: testLogger(), Now: func() time.Time { return testNow }}
+	if apply != nil {
+		apply(&opts)
+	}
+	h, err := New(opts)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
