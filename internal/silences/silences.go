@@ -31,7 +31,6 @@ package silences
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -43,16 +42,19 @@ import (
 	"github.com/BigKAA/amrelay/internal/alertmanager"
 	"github.com/BigKAA/amrelay/internal/limit"
 	"github.com/BigKAA/amrelay/internal/poller"
+	"github.com/BigKAA/amrelay/internal/promapi"
 )
 
-// Envelope error types and their HTTP status codes.
+// Envelope error types and their HTTP status codes. The envelope bytes come
+// from the shared promapi package, which the telemetry status endpoints use
+// as well.
 const (
-	errTypeBadData          = "bad_data"
-	errTypeNotFound         = "not_found"
-	errTypeUpstream         = "upstream"
-	errTypeMethodNotAllowed = "method_not_allowed"
-	errTypePayloadTooLarge  = "payload_too_large"
-	errTypeUnavailable      = "unavailable"
+	errTypeBadData          = promapi.ErrTypeBadData
+	errTypeNotFound         = promapi.ErrTypeNotFound
+	errTypeUpstream         = promapi.ErrTypeUpstream
+	errTypeMethodNotAllowed = promapi.ErrTypeMethodNotAllowed
+	errTypePayloadTooLarge  = promapi.ErrTypePayloadTooLarge
+	errTypeUnavailable      = promapi.ErrTypeUnavailable
 )
 
 // errorTooManyConcurrent is the error text answered when the shared
@@ -209,47 +211,20 @@ func (h *Handler) Register(r Registrar) {
 	r.Handle("/api/v1/silences/{target}/{id}", http.HandlerFunc(h.handleSilenceByID))
 }
 
-// successEnvelope is the answer of every successful call.
-type successEnvelope struct {
-	Status string `json:"status"`
-	Data   any    `json:"data"`
-}
-
-// errorEnvelope is the answer of every failed call.
-type errorEnvelope struct {
-	Status    string `json:"status"`
-	ErrorType string `json:"errorType"`
-	Error     string `json:"error"`
-}
-
-// writeSuccess answers 200 with the success envelope.
+// writeSuccess answers 200 with the success envelope. The rendering lives in
+// the shared promapi package; the wrapper keeps the call sites short.
 func writeSuccess(w http.ResponseWriter, data any) {
-	writeJSON(w, http.StatusOK, successEnvelope{Status: "success", Data: data})
+	promapi.WriteSuccess(w, data)
 }
 
 // writeError answers with the error envelope and the given status.
 func writeError(w http.ResponseWriter, code int, errorType, text string) {
-	writeJSON(w, code, errorEnvelope{Status: "error", ErrorType: errorType, Error: text})
-}
-
-// writeJSON renders one envelope answer.
-func writeJSON(w http.ResponseWriter, code int, payload any) {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		// The envelopes carry only values the handlers built; this cannot
-		// happen in practice, but the answer must stay well-formed.
-		body = []byte(`{"status":"error","errorType":"internal","error":"cannot render the answer"}`)
-		code = http.StatusInternalServerError
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_, _ = w.Write(body)
+	promapi.WriteError(w, code, errorType, text)
 }
 
 // methodNotAllowed answers 405 with the methods the route accepts.
 func methodNotAllowed(w http.ResponseWriter, allow string) {
-	w.Header().Set("Allow", allow)
-	writeError(w, http.StatusMethodNotAllowed, errTypeMethodNotAllowed, "method not allowed")
+	promapi.MethodNotAllowed(w, allow)
 }
 
 // timePtr converts a time for JSON rendering: zero times are omitted, the
