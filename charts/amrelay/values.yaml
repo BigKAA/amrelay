@@ -39,9 +39,9 @@ revisionHistoryLimit: 10
 image:
   # Release images live in Yandex Container Registry only.
   repository: cr.cloud.yandex.net/crpklna5l8v5m7c0ipst/amrelay
-  # Image tag; empty means the Chart appVersion ("0.1.0"). Note that
-  # GIT-WORKFLOW.md builds release images with VERSION=vX.Y.Z, so if your
-  # registry holds v-prefixed tags, set image.tag: v0.1.0 explicitly.
+  # Image tag; empty means the Chart appVersion ("0.1.0"). Release image
+  # tags carry the version without the "v" prefix (the git tag is vX.Y.Z,
+  # the image tag is X.Y.Z) - see GIT-WORKFLOW.md.
   tag: ""
   # IfNotPresent is right for immutable version tags.
   pullPolicy: IfNotPresent

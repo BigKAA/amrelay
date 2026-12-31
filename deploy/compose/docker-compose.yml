@@ -3,9 +3,9 @@
 # file for the five-line quick start.
 services:
   amrelay:
-    # Release images live only in Yandex Container Registry; note that
-    # GIT-WORKFLOW.md tags releases as vX.Y.Z, so the tag below may need a
-    # "v" prefix for the tag you actually pulled.
+    # Release images live only in Yandex Container Registry. Image tags
+    # carry the version without the "v" prefix (the git tag is vX.Y.Z,
+    # the image tag is X.Y.Z) - see GIT-WORKFLOW.md.
     image: cr.cloud.yandex.net/crpklna5l8v5m7c0ipst/amrelay:0.1.0
     # The distroless image already runs as 65532:65532; stating it here keeps
     # the guarantee independent of the image default.

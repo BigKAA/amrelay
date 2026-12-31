@@ -107,7 +107,18 @@ git push origin --delete <branch-name>
 
 There is no tag-triggered release workflow in this repository: CI only lints,
 tests and builds the image, it never publishes anything. Releases are done by
-hand until automation is added:
+hand until automation is added.
+
+**Tag convention.** The git tag is `vX.Y.Z` (annotated, on `main`). The image
+tag is the same version **without** the `v`: `X.Y.Z`. The chart `appVersion`
+and `deploy/compose` use the same no-`v` form, so a release of 0.2.0 means
+git tag `v0.2.0`, image `cr.cloud.yandex.net/crpklna5l8v5m7c0ipst/amrelay:0.2.0`,
+chart `appVersion: "0.2.0"`. `make docker VERSION=X.Y.Z PUSH=1` publishes
+exactly one tag - the `X.Y.Z` given in `VERSION` (no `latest`, no `v` form);
+without `PUSH=1` the same command writes the multi-arch image into a local
+OCI archive under `tmp/` instead of pushing.
+
+The release checklist, in the order the repository expects:
 
 1. Prepare the `CHANGELOG.md` section for the new version first
    (Keep a Changelog format)
@@ -120,13 +131,13 @@ git tag -a vX.Y.Z -m "Release vX.Y.Z"
 git push origin vX.Y.Z
 ```
 
-3. Build and publish the multi-arch image (`linux/amd64`, `linux/arm64`).
-   It goes **only** to Yandex Container Registry
-   (`cr.cloud.yandex.net/crpklna5l8v5m7c0ipst/amrelay:vX.Y.Z`); Docker
+3. Build and publish the multi-arch image (`linux/amd64`, `linux/arm64`)
+   with the no-`v` version. It goes **only** to Yandex Container Registry
+   (`cr.cloud.yandex.net/crpklna5l8v5m7c0ipst/amrelay:X.Y.Z`); Docker
    authentication is provided by the Yandex Cloud `yc` credential helper:
 
 ```bash
-make docker VERSION=vX.Y.Z PUSH=1
+make docker VERSION=X.Y.Z PUSH=1
 ```
 
 4. Verify that the published manifest has exactly two platforms,
