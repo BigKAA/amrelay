@@ -23,8 +23,8 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/BigKAA/amrelay/internal/auth"
-	"github.com/BigKAA/amrelay/internal/coordination"
 	"github.com/BigKAA/amrelay/internal/config"
+	"github.com/BigKAA/amrelay/internal/coordination"
 	"github.com/BigKAA/amrelay/internal/dispatcher"
 	"github.com/BigKAA/amrelay/internal/facade"
 	"github.com/BigKAA/amrelay/internal/limit"
@@ -357,7 +357,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	// callbacks return at once and never block (the poller contract). The
 	// Connected hook completes the readiness gate.
 	coordinator, err := coordination.New(coordination.Options{
-		Config:   cfg,
+		Config: cfg,
 		Hooks: coordination.Hooks{
 			Acquired:  p.Acquired,
 			Lost:      p.Lost,

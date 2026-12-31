@@ -159,8 +159,8 @@ type targetWorker struct {
 	// coordinator and true in standalone mode.
 	mu            sync.Mutex
 	owned         bool
-	wake          chan struct{}          // closed by the next ownership grant; always replaced open under mu
-	sessionCancel context.CancelFunc     // cancels the running ownership session; nil when none runs
+	wake          chan struct{}      // closed by the next ownership grant; always replaced open under mu
+	sessionCancel context.CancelFunc // cancels the running ownership session; nil when none runs
 	coordinated   bool
 
 	// Everything below is owned by the target goroutine only.
