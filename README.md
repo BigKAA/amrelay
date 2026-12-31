@@ -94,7 +94,7 @@ The two HA alerting rules above apply to `k8s` unchanged.
 
 ## Configuration
 
-Configuration comes from a YAML file (`--config`, default `config.yaml`), `AMRELAY_*` environment variables and command-line flags, in that order of increasing precedence. Secret values support the `_FILE` pattern (`keep.api_key_file`, `password_file`, `bearer_token_file` and friends), so they can be mounted as files. Use secrets of at least 8 characters: the log redaction of shorter values also hits unrelated log values.
+Configuration comes from a YAML file (`--config`, default `config.yaml`), `AMRELAY_*` environment variables and command-line flags, in that order of increasing precedence. Secret values support the `_FILE` pattern (`keep.api_key_file`, `password_file`, `bearer_token_file` and friends), so they can be mounted as files. Use secrets of at least 8 characters: the log redaction of shorter values also hits unrelated log values. Never put secrets into URL query parameters of the target and Keep URLs: URLs are shown as configured on the unauthenticated telemetry server and also surface in poll error texts, so keep secrets in `password`, `bearer_token` or custom headers, which the server redacts. Never put secrets into URL query parameters of the target and Keep URLs: URLs are shown as configured on the unauthenticated telemetry server and also surface in poll error texts, so keep secrets in `password`, `bearer_token` or custom headers, which the server redacts. amrelay sets no limit on the number of concurrent connections per server: slow clients are bounded only by the header read timeout and the body read deadline. When `api.auth.type` is `none`, keep both listeners behind a load balancer or a NetworkPolicy that limits connections.
 
 ## Observability
 
