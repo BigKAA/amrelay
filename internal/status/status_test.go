@@ -256,6 +256,22 @@ func TestSnapshotKeepStateAggregation(t *testing.T) {
 		}
 	})
 
+	t.Run("error when the only attempt failed", func(t *testing.T) {
+		// The first delivery attempt failed and nothing was ever sent: the
+		// error must count even though LastSend is still zero.
+		sn := build([]dispatcher.Status{
+			{Target: "a", LastError: "keep is down"},
+			{Target: "b"},
+		})
+		if sn.Runtime.Keep.State != KeepStateError {
+			t.Errorf("keep state = %q, want error (the only attempt failed)", sn.Runtime.Keep.State)
+		}
+		want := fmt.Sprintf("target %q: keep is down", "a")
+		if sn.Runtime.Keep.LastError != want {
+			t.Errorf("keep lastError = %q, want %q", sn.Runtime.Keep.LastError, want)
+		}
+	})
+
 	t.Run("ok after a successful send", func(t *testing.T) {
 		sn := build([]dispatcher.Status{
 			{Target: "a", LastSend: sendAt},
