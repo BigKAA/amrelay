@@ -21,8 +21,9 @@ import (
 // newCoordinatedHarness builds a harness whose poller runs with
 // Coordinated set and is never granted the target: the replica answers as a
 // non-owner. The poller loop runs, so Acquired can flip the harness into
-// the owner role inside a test.
-func newCoordinatedHarness(t *testing.T, labels map[string]string, urls ...string) *harness {
+// the owner role inside a test. The optional urls replace the stub URL (a
+// dead upstream, for the failure paths).
+func newCoordinatedHarness(t *testing.T, urls ...string) *harness {
 	t.Helper()
 	am := newAMStub(t)
 	targetURLs := []string{am.url()}
@@ -34,7 +35,6 @@ func newCoordinatedHarness(t *testing.T, labels map[string]string, urls ...strin
 		URLs:         targetURLs,
 		Timeout:      config.Duration{Duration: 2 * time.Second},
 		PollInterval: config.Duration{Duration: 20 * time.Millisecond},
-		Labels:       labels,
 	}
 	cfg := &config.Config{
 		Mode:         state.ModeFork,
@@ -71,7 +71,7 @@ func targetsOf(t *testing.T, body map[string]any) []map[string]any {
 }
 
 func TestTargetsShowUnownedUntilAcquired(t *testing.T) {
-	hs := newCoordinatedHarness(t, nil)
+	hs := newCoordinatedHarness(t)
 	hs.am.setAlerts(mkAlert("fp-a"))
 
 	code, _, body := getJSON(t, hs.h, http.MethodGet, "/api/v1/targets", "")
@@ -105,7 +105,7 @@ func TestTargetsShowUnownedUntilAcquired(t *testing.T) {
 }
 
 func TestNonOwnerServesFreshAlertsView(t *testing.T) {
-	hs := newCoordinatedHarness(t, nil)
+	hs := newCoordinatedHarness(t)
 	hs.am.setAlerts(mkAlert("fp-a"))
 
 	// The replica owns nothing, so the snapshot is empty: the endpoint must
@@ -130,7 +130,7 @@ func TestNonOwnerServesFreshAlertsView(t *testing.T) {
 }
 
 func TestOwnerServesAlertsViewWithoutFetch(t *testing.T) {
-	hs := newCoordinatedHarness(t, nil)
+	hs := newCoordinatedHarness(t)
 	hs.am.setAlerts(mkAlert("fp-a"))
 	hs.poller.Acquired("billing")
 	hs.waitState(t, "billing", targetStateActive)
@@ -149,7 +149,7 @@ func TestOwnerServesAlertsViewWithoutFetch(t *testing.T) {
 }
 
 func TestNonOwnerFingerprintCreateResolvesThroughLookup(t *testing.T) {
-	hs := newCoordinatedHarness(t, nil)
+	hs := newCoordinatedHarness(t)
 	hs.am.setAlerts(mkAlert("fp-a"))
 	hs.am.setScript(func(*http.Request, []byte) (int, string) {
 		return http.StatusOK, `{"silenceID":"sil-nonowner"}`
@@ -198,7 +198,7 @@ func TestNonOwnerLookupFailureAnswersUpstream(t *testing.T) {
 	// alerts view and the fingerprint create answer 502 upstream.
 	dead := httptest.NewServer(http.HandlerFunc(http.NotFound))
 	dead.Close()
-	hs := newCoordinatedHarness(t, nil, dead.URL)
+	hs := newCoordinatedHarness(t, dead.URL)
 
 	code, _, body := getJSON(t, hs.h, http.MethodGet, "/api/v1/targets/billing/alerts", "")
 	if code != http.StatusBadGateway || body["errorType"] != errTypeUpstream {

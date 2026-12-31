@@ -132,7 +132,7 @@ func New(opts Options) (Coordinator, error) {
 	for i := range cfg.Targets {
 		name := cfg.Targets[i].Name
 		names[i] = name
-		if cfg.Coordination.Type == TypeNone || shardOf(name)%uint64(cfg.Coordination.ShardCount) == uint64(cfg.Coordination.ShardIndex) {
+		if cfg.Coordination.Type == TypeNone || shardMatches(name, cfg.Coordination.ShardIndex, cfg.Coordination.ShardCount) {
 			owned[name] = true
 		}
 	}
@@ -161,6 +161,16 @@ func New(opts Options) (Coordinator, error) {
 func shardOf(name string) uint64 {
 	sum := sha256.Sum256([]byte(name))
 	return binary.BigEndian.Uint64(sum[:8])
+}
+
+// shardMatches reports whether the target belongs to this replica's shard.
+// The factory validated the static settings before calling; the explicit
+// bounds keep the conversions overflow-free for any future hand-built path.
+func shardMatches(name string, shardIndex, shardCount int) bool {
+	if shardCount <= 0 || shardIndex < 0 {
+		return false
+	}
+	return shardOf(name)%uint64(shardCount) == uint64(shardIndex)
 }
 
 // fixedCoordinator serves the none and static types: the ownership is fully
