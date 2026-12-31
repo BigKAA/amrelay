@@ -444,30 +444,128 @@ func TestK8sStoppedLeadingWithoutLeadership(t *testing.T) {
 	}
 
 	// client-go calls OnStoppedLeading on every elector exit even without
-	// leadership; the coordinator's own callbacks stay idempotent when they
-	// repeat (the poller tolerates a redundant loss the same way).
+	// leadership; one term per elector keeps the coordinator's callbacks
+	// idempotent when they repeat (the poller tolerates a redundant loss
+	// the same way).
 	kc, ok := c.(*k8sCoordinator)
 	if !ok {
 		t.Fatalf("New returned %T, want *k8sCoordinator", c)
 	}
-	kc.markNotOwned("billing")
-	kc.markNotOwned("billing")
+	term := &leaseTerm{}
+	kc.markNotOwned(term, "billing")
+	kc.markNotOwned(term, "billing")
 	if kc.Owns("billing") {
 		t.Error("Owns(billing) = true after repeated losses, want false")
 	}
 	if v := gaugeValue(t, reg, "billing"); v != 0 {
 		t.Errorf("amrelay_lease_active{target=billing} = %v after repeated losses, want 0", v)
 	}
-	// A grant followed by two losses in a row also keeps the state
-	// consistent.
-	kc.markOwned("billing")
+	// A grant on a fresh elector's term followed by two losses in a row
+	// also keeps the state consistent.
+	led := &leaseTerm{}
+	kc.markOwned(led, "billing")
 	if !kc.Owns("billing") {
-		t.Error("Owns(billing) = false after a direct grant")
+		t.Error("Owns(billing) = false after a direct grant on a live term")
 	}
-	kc.markNotOwned("billing")
-	kc.markNotOwned("billing")
+	kc.markNotOwned(led, "billing")
+	kc.markNotOwned(led, "billing")
 	if kc.Owns("billing") || gaugeValue(t, reg, "billing") != 0 {
 		t.Error("the ownership flags or the gauge stayed on after two losses in a row")
+	}
+}
+
+// The term guard against the elector's callback ordering: a stop that lands
+// before the start goroutine of the same elector must leave the ownership
+// off. Without it a grant for a Lease that is already released would stay
+// on until the process exits.
+func TestK8sLateStartAfterStopIsIgnored(t *testing.T) {
+	const ns = "amrelay-test"
+	reg := prometheus.NewPedanticRegistry()
+	rec := &hookRecorder{}
+	c, err := New(Options{
+		Config:   k8sTestConfig(ns, time.Second, "billing"),
+		Hooks:    rec.hooks(),
+		Client:   fake.NewSimpleClientset(),
+		Identity: "replica-term",
+		Registry: reg,
+		Logger:   discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	kc := c.(*k8sCoordinator)
+
+	// The elector exits (OnStoppedLeading fires on every exit, even without
+	// leadership), and only then is the parked start goroutine scheduled.
+	term := &leaseTerm{}
+	kc.markNotOwned(term, "billing")
+	if kc.Owns("billing") {
+		t.Error("Owns(billing) = true before the late start, want false")
+	}
+	kc.markOwned(term, "billing")
+	if kc.Owns("billing") {
+		t.Error("Owns(billing) = true after the late start, want false: the term is stopped")
+	}
+	if v := gaugeValue(t, reg, "billing"); v != 0 {
+		t.Errorf("amrelay_lease_active{target=billing} = %v after the late start, want 0", v)
+	}
+	if _, acquired, _ := rec.calls(); len(acquired) != 0 {
+		t.Errorf("Acquired fired %v for a stale grant, want none", acquired)
+	}
+
+	// A second stop of the same term leaves the state untouched.
+	kc.markNotOwned(term, "billing")
+	if kc.Owns("billing") || gaugeValue(t, reg, "billing") != 0 {
+		t.Error("the state flipped after a second stop of the same term")
+	}
+
+	// A new elector means a new term: its grant is accepted again.
+	fresh := &leaseTerm{}
+	kc.markOwned(fresh, "billing")
+	if !kc.Owns("billing") {
+		t.Error("Owns(billing) = false after a grant on a fresh term, want true")
+	}
+	if _, acquired, _ := rec.calls(); len(acquired) != 1 {
+		t.Errorf("Acquired fired %d times, want exactly the fresh term's grant", len(acquired))
+	}
+	kc.markNotOwned(fresh, "billing")
+}
+
+// Acquired -> immediate cancel: however the elector's start and stop
+// goroutines were scheduled, after Run returned the target must be
+// unowned, the gauge at 0 and the Lease released. Repeated with fresh
+// coordinators, because a cancelled Run cannot restart.
+func TestK8sCancelAfterAcquireLeavesNothingOwned(t *testing.T) {
+	const ns = "amrelay-test"
+	for i := 0; i < 5; i++ {
+		cs := fake.NewSimpleClientset()
+		reg := prometheus.NewPedanticRegistry()
+		rec := &hookRecorder{}
+		c, err := New(Options{
+			Config:   k8sTestConfig(ns, time.Second, "billing"),
+			Hooks:    rec.hooks(),
+			Client:   cs,
+			Identity: "replica-race",
+			Registry: reg,
+			Logger:   discardLogger(),
+		})
+		if err != nil {
+			t.Fatalf("New iteration %d: %v", i, err)
+		}
+		stop := runCoordinator(t, c)
+		rec.waitAcquired(t, 1)
+		stop() // cancel right after the grant and wait for Run's return
+
+		if c.Owns("billing") {
+			t.Fatalf("iteration %d: Owns(billing) = true after Run returned, want false", i)
+		}
+		if v := gaugeValue(t, reg, "billing"); v != 0 {
+			t.Fatalf("iteration %d: amrelay_lease_active{target=billing} = %v after Run returned, want 0", i, v)
+		}
+		lease := leaseFromFake(t, cs, ns, leaseName("billing"))
+		if holder := holderOf(lease); holder != "" {
+			t.Fatalf("iteration %d: holderIdentity = %q after Run returned, want the release to have cleared it", i, holder)
+		}
 	}
 }
 

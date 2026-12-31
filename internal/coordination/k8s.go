@@ -19,11 +19,26 @@
 // target to the poller (gauge 1, Acquired hook); OnStoppedLeading revokes
 // it (gauge 0, Lost hook). client-go calls OnStoppedLeading on EVERY
 // elector exit, including one that never led, so both the poller side and
-// this side are idempotent. Run returns only after every elector returned
-// (FR-H5): with ReleaseOnCancel the cancellation releases the Leases
-// inside the electors, bounded by the renew deadline, which is why the
-// serve wiring cancels the coordinator in parallel with the dispatcher
-// drain instead of inside its budget.
+// this side are idempotent.
+//
+// The two callbacks can land in the reverse order at the edges: client-go
+// starts OnStartedLeading on its own goroutine (a bare `go` in
+// LeaderElector.Run) and runs OnStoppedLeading synchronously on Run's
+// exit, so a cancel right after an acquire may run the stop callback while
+// the start goroutine is still parked. Every elector therefore gets one
+// leaseTerm captured by both callbacks: markNotOwned stops the term first
+// and markOwned refuses a stopped term, so a grant for a Lease that is
+// already released can never flip the ownership back on. Both callbacks
+// hold ownedMu for their whole body - the hooks are non-blocking by
+// contract (the poller's Acquired/Lost only take the worker mutex and
+// cancel a context) - and Owns reads under the same lock, so the flag, the
+// gauge and the term are always consistent.
+//
+// Run returns only after every elector returned (FR-H5): with
+// ReleaseOnCancel the cancellation releases the Leases inside the electors,
+// bounded by the renew deadline, which is why the serve wiring cancels the
+// coordinator in parallel with the dispatcher drain instead of inside its
+// budget.
 //
 // Recovery: after a loss (the elector's Run returned while the context is
 // alive) the goroutine waits one RetryPeriod and starts a NEW elector for
@@ -68,6 +83,20 @@ import (
 // leaseNamePrefix names every Lease of this service, so RBAC and kubectl
 // queries can select them.
 const leaseNamePrefix = "amrelay-"
+
+// leaseTerm marks one elector's callback lifetime and closes the ordering
+// gap between the elector's callbacks: client-go runs OnStartedLeading on a
+// bare goroutine and OnStoppedLeading synchronously on Run's exit, so a
+// cancel right after an acquire can land the stop before the parked start.
+// markNotOwned stops the term first and markOwned refuses a stopped term,
+// which turns a late grant for an already released Lease into a no-op
+// instead of an ownership stuck on until the process exits. runElectorLoop
+// creates one term per elector and both callbacks capture it; access
+// happens under the coordinator's ownedMu, which both callbacks hold for
+// their whole body.
+type leaseTerm struct {
+	stopped bool
+}
 
 // targetLabelKey carries the target name on the Lease for humans. See the
 // file comment for why it is a label and not an annotation.
@@ -307,6 +336,10 @@ func (c *k8sCoordinator) runElectorLoop(ctx context.Context, target string) {
 		Labels: map[string]string{targetLabelKey: target},
 	}
 	for ctx.Err() == nil {
+		// One term per elector: a loss restarts the loop with a new elector
+		// and a fresh term, so only grants of the same elector's lifetime
+		// are refused (see leaseTerm).
+		term := &leaseTerm{}
 		elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
 			Lock:            lock,
 			Name:            lease,
@@ -315,8 +348,8 @@ func (c *k8sCoordinator) runElectorLoop(ctx context.Context, target string) {
 			RetryPeriod:     c.retryDur,
 			ReleaseOnCancel: true,
 			Callbacks: leaderelection.LeaderCallbacks{
-				OnStartedLeading: func(context.Context) { c.markOwned(target) },
-				OnStoppedLeading: func() { c.markNotOwned(target) },
+				OnStartedLeading: func(context.Context) { c.markOwned(term, target) },
+				OnStoppedLeading: func() { c.markNotOwned(term, target) },
 			},
 		})
 		if err != nil {
@@ -346,12 +379,19 @@ func (c *k8sCoordinator) runElectorLoop(ctx context.Context, target string) {
 }
 
 // markOwned records the grant (the elector's OnStartedLeading): the flag,
-// the gauge and the Acquired hook hand the target to the poller. Runs on
-// the elector's callback goroutine.
-func (c *k8sCoordinator) markOwned(target string) {
+// the gauge and the Acquired hook hand the target to the poller. It runs on
+// the elector's own start goroutine, which client-go may schedule after the
+// stop callback of the same term - on a stopped term the grant is stale
+// (the Lease was already released) and must not resurrect the ownership.
+// The whole body holds ownedMu: the flag, the gauge, the log and the hook
+// change together or not at all.
+func (c *k8sCoordinator) markOwned(term *leaseTerm, target string) {
 	c.ownedMu.Lock()
+	defer c.ownedMu.Unlock()
+	if term.stopped {
+		return
+	}
 	c.owned[target] = true
-	c.ownedMu.Unlock()
 	c.metrics.set(target, true)
 	c.logger.Info("target acquired", "target", target, "lease", leaseName(target))
 	if c.hooks.Acquired != nil {
@@ -359,17 +399,20 @@ func (c *k8sCoordinator) markOwned(target string) {
 	}
 }
 
-// markNotOwned records a revocation (the elector's OnStoppedLeading).
-// client-go calls the callback on every elector exit, even one that never
-// led, so the flag and the gauge are already consistent for those exits and
-// only the log and the Lost hook could double-fire; the hook is delivered
-// on every exit anyway (the poller treats a redundant loss as a no-op),
-// while the Warn record stays tied to a real ownership transition.
-func (c *k8sCoordinator) markNotOwned(target string) {
+// markNotOwned records a revocation (the elector's OnStoppedLeading). It
+// stops the term first, so a start goroutine of the same elector scheduled
+// after this point finds the term stopped and refuses the grant. client-go
+// calls the callback on every elector exit, even one that never led, so the
+// flag and the gauge are already consistent for those exits and only the
+// log could double-fire; the Lost hook is delivered on every exit anyway
+// (the poller treats a redundant loss as a no-op), while the Warn record
+// stays tied to a real ownership transition.
+func (c *k8sCoordinator) markNotOwned(term *leaseTerm, target string) {
 	c.ownedMu.Lock()
+	defer c.ownedMu.Unlock()
+	term.stopped = true
 	wasOwned := c.owned[target]
 	c.owned[target] = false
-	c.ownedMu.Unlock()
 	c.metrics.set(target, false)
 	if wasOwned {
 		c.logger.Warn("target lost", "target", target, "lease", leaseName(target))
