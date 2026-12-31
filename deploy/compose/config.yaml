@@ -1,0 +1,48 @@
+# amrelay configuration for the docker compose quick start (fork mode).
+#
+# The file is mounted read-only at /etc/amrelay/config.yaml by
+# docker-compose.yml. Full configuration reference: the repository README.
+#
+# Fork mode: amrelay delivers alert events to Keep and exposes the silence
+# API (POST /api/v1/silences) and the /am/{target} Alertmanager facade.
+mode: fork
+
+# The centralized Keep. The quick start expects Keep running on the Docker
+# host; replace with the real address of your Keep instance.
+keep:
+  url: http://host.docker.internal:8080
+  # The API key is read from a file (the file value wins over keep.api_key),
+  # so the secret never sits in this ConfigMap-like file: docker-compose.yml
+  # mounts ./secrets read-only at /etc/amrelay/secrets.
+  api_key_file: /etc/amrelay/secrets/keep-api-key
+
+# The Alertmanagers to poll. The compose file starts one at
+# http://alertmanager:9093 (the compose service name).
+targets:
+  - name: demo
+    url: http://alertmanager:9093
+
+# The compose example runs a single replica, so no coordination is needed.
+# For several replicas see the repository README (static or k8s types).
+coordination:
+  type: none
+
+# Telemetry defaults: :8081 with the built-in WEB UI (ui_enabled) and a 5 s
+# UI auto-refresh. Metrics: /metrics; probes: /healthz and /readyz;
+# per-target status: /api/v1/targets. The telemetry server has NO
+# authentication - keep :8081 private.
+
+# The silence API accepts unauthenticated requests while api.auth.type is
+# none. To protect it, switch to basic auth and put the password in the
+# secrets directory the same way as the Keep API key (create
+# secrets/api-password and reference the file below):
+#
+# api:
+#   auth:
+#     type: basic
+#     users:
+#       - username: ops
+#         password_file: /etc/amrelay/secrets/api-password
+api:
+  auth:
+    type: none

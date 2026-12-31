@@ -1,0 +1,70 @@
+# Docker compose quick start for amrelay: one relay replica, one Alertmanager
+# and a feed that posts one demo alert every 30 s. See README.md next to this
+# file for the five-line quick start.
+services:
+  amrelay:
+    # Release images live only in Yandex Container Registry; note that
+    # GIT-WORKFLOW.md tags releases as vX.Y.Z, so the tag below may need a
+    # "v" prefix for the tag you actually pulled.
+    image: cr.cloud.yandex.net/crpklna5l8v5m7c0ipst/amrelay:0.1.0
+    # The distroless image already runs as 65532:65532; stating it here keeps
+    # the guarantee independent of the image default.
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # host.docker.internal works out of the box on Docker Desktop and
+    # OrbStack; on plain Linux the host-gateway mapping below resolves it to
+    # the host bridge address.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8080:8080" # the main API: silences, Alertmanager facade
+      - "8081:8081" # telemetry: metrics, probes, status, WEB UI
+    volumes:
+      - ./config.yaml:/etc/amrelay/config.yaml:ro
+      - ./secrets:/etc/amrelay/secrets:ro
+    depends_on:
+      - alertmanager
+    # The specification budget for the whole process.
+    mem_limit: 256m
+    restart: unless-stopped
+    # No healthcheck here on purpose: the distroless image carries no shell,
+    # curl or wget, so there is nothing to run a container-internal probe
+    # with. Check http://localhost:8081/healthz from outside instead.
+
+  alertmanager:
+    image: docker.io/prom/alertmanager:v0.35.1
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "9093:9093"
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9093/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  alert-feed:
+    # Posts one firing demo alert to Alertmanager every 30 s so the quick
+    # start shows data in the WEB UI and in Keep. Stop it once the stand is
+    # familiar: docker compose stop alert-feed
+    image: docker.io/curlimages/curl:latest
+    depends_on:
+      - alertmanager
+    entrypoint:
+      - /bin/sh
+      - -c
+    command:
+      - |
+        while true; do
+          curl -s -X POST http://alertmanager:9093/api/v2/alerts \
+            -H 'Content-Type: application/json' \
+            -d "[{\"labels\":{\"alertname\":\"QuickStartDemoAlert\",\"instance\":\"demo-host-1\",\"severity\":\"warning\"},\"annotations\":{\"summary\":\"Quick start demo alert\"},\"startsAt\":\"$$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\"}]" \
+            > /dev/null
+          sleep 30
+        done
+    restart: unless-stopped
