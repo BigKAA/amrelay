@@ -1,0 +1,46 @@
+{{- if .Values.rbac.create }}
+{{- if include "amrelay.leasesRBAC" . }}
+{{- $leaseNames := fromYamlArray (include "amrelay.leaseResourceNames" .) }}
+{{- if not $leaseNames }}
+{{- fail "lease RBAC is enabled (rbac.create + rbac.leaseCoordination) but no target names are known: set rbac.leaseTargetNames (required with config.existingConfigMap) or provide config.inline.targets[].name" }}
+{{- end }}
+# RBAC for coordination.type: k8s. One coordination.k8s.io/v1 Lease per
+# target, named amrelay-<first 16 hex characters of sha256(target)>. The
+# name is deterministic from the target name, so `create` is the only rule
+# that cannot be scoped with resourceNames (the name is not known at
+# authorization time); `get` and `update` are scoped to the deterministic
+# names.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "amrelay.fullname" . }}-leases
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "amrelay.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames:
+      {{- toYaml $leaseNames | nindent 6 }}
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "amrelay.fullname" . }}-leases
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "amrelay.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "amrelay.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: {{ include "amrelay.fullname" . }}-leases
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}
+{{- end }}
