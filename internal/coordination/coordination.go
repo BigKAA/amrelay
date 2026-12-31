@@ -6,19 +6,24 @@
 // fixed number of replicas by shard: a replica owns the target exactly when
 // uint64(sha256(name)[0:8], big-endian) % shard_count == shard_index
 // (FR-H3), so every target has exactly one owner while every replica is up.
-// "k8s" - one Kubernetes Lease per target; not implemented yet, the factory
-// rejects the type until that pass lands.
+// "k8s" - one Kubernetes Lease per target through client-go leader election
+// (FR-H2): the Lease lives in the configured namespace and is named
+// amrelay-<sha256(target)[0:16 hex]>, a replica owns the target while it
+// renews the Lease, and the other replicas keep serving the API and stand
+// ready to take the target over within lease_duration.
 //
-// The rule above is deterministic and needs no communication: every replica
-// computes the same partition from the target names alone. Target names are
-// unique by configuration validation, so every target lands in exactly one
-// shard. An unknown target (not in the configuration) is never owned. Zero
-// configured targets is valid: the replica owns nothing.
+// The static rule above is deterministic and needs no communication: every
+// replica computes the same partition from the target names alone. Target
+// names are unique by configuration validation, so every target lands in
+// exactly one shard. An unknown target (not in the configuration) is never
+// owned. Zero configured targets is valid: the replica owns nothing.
 //
 // none and static ownership never changes at runtime, so these types never
 // call Hooks.Lost and Ready is true from construction. Run reports Connected
 // once, hands every owned target to Hooks.Acquired in configuration order,
-// then blocks until the context is done.
+// then blocks until the context is done. The k8s coordinator establishes the
+// channel first (Ready stays false until the Kubernetes API answered) and
+// reports ownership through the elector callbacks afterwards.
 package coordination
 
 import (
@@ -28,6 +33,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -62,8 +69,8 @@ type Coordinator interface {
 	// (not in the configuration) is never owned.
 	Owns(target string) bool
 	// Ready reports whether the coordination channel is established. For
-	// none and static that is always true; a future k8s coordinator reports
-	// false until the Kubernetes API answered.
+	// none and static that is always true; the k8s coordinator reports
+	// false until the Kubernetes API answered (FR-O2).
 	Ready() bool
 	// Run blocks until ctx is done. It fires the Connected and Acquired
 	// hooks first; a context that is already cancelled skips them, because
@@ -86,18 +93,40 @@ type Options struct {
 	// Identity overrides the holder identity of the configuration; for
 	// tests. Only the k8s type uses it.
 	Identity string
+	// Client overrides the Kubernetes client the k8s coordinator talks to
+	// (tests use k8s.io/client-go/kubernetes/fake). Nil means: build the
+	// in-cluster client with rest.InClusterConfig() and
+	// kubernetes.NewForConfig; outside a cluster that fails with an error
+	// naming the problem. Only the k8s type uses it.
+	Client kubernetes.Interface
+	// Namespace overrides the Lease namespace of the k8s coordinator.
+	// Empty means: coordination.namespace from the configuration, else the
+	// namespace projected into the pod's service account; an error when
+	// neither is available. Only the k8s type uses it.
+	Namespace string
 }
 
 // New builds the coordinator for the configured coordination type. Errors
 // name the problem and cover the cases configuration validation normally
 // catches, so a hand-built configuration cannot panic here: a nil config,
-// an unknown type, a static shard outside [0, shard_count), the not-yet
-// implemented k8s type and a duplicate metric registration.
+// an unknown type, a static shard outside [0, shard_count), a k8s client or
+// namespace that cannot be resolved outside a cluster, and a duplicate
+// metric registration.
 func New(opts Options) (Coordinator, error) {
 	if opts.Config == nil {
 		return nil, errors.New("coordination: config is required")
 	}
 	cfg := opts.Config
+
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	identity := opts.Identity
+	if identity == "" {
+		identity = cfg.Coordination.Identity
+	}
+
 	switch cfg.Coordination.Type {
 	case TypeNone:
 	case TypeStatic:
@@ -109,19 +138,10 @@ func New(opts Options) (Coordinator, error) {
 				cfg.Coordination.ShardCount, cfg.Coordination.ShardCount, cfg.Coordination.ShardIndex)
 		}
 	case TypeK8s:
-		return nil, errors.New(`coordination: type "k8s" is not implemented`)
+		return newK8sCoordinator(opts, logger, identity)
 	default:
 		return nil, fmt.Errorf("coordination: unknown type %q, want %q, %q or %q",
 			cfg.Coordination.Type, TypeNone, TypeStatic, TypeK8s)
-	}
-
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-	identity := opts.Identity
-	if identity == "" {
-		identity = cfg.Coordination.Identity
 	}
 
 	// The partition is computed once from the target names: with none every
@@ -178,7 +198,7 @@ func shardMatches(name string, shardIndex, shardCount int) bool {
 // and waits.
 type fixedCoordinator struct {
 	coordType string
-	identity  string // the holder identity; only the k8s type needs it
+	identity  string // the resolved holder identity; none and static never use it
 	logger    *slog.Logger
 	hooks     Hooks
 	owned     map[string]bool

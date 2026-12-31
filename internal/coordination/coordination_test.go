@@ -309,13 +309,6 @@ func TestRunSkipsHooksOnCancelledContext(t *testing.T) {
 	}
 }
 
-func TestK8sIsNotImplemented(t *testing.T) {
-	_, err := New(Options{Config: testConfig(TypeK8s, 0, 0, "alpha")})
-	if err == nil || !strings.Contains(err.Error(), `type "k8s" is not implemented`) {
-		t.Fatalf("k8s error = %v, want the not-implemented error", err)
-	}
-}
-
 func TestNewRejectsInvalidOptions(t *testing.T) {
 	cases := []struct {
 		name    string

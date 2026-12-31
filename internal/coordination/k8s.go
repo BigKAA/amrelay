@@ -1,0 +1,454 @@
+// The k8s coordination type: one Kubernetes Lease per target through
+// client-go leader election (FR-H2, FR-H5, FR-O2).
+//
+// Lease layout: every configured target gets one coordination.k8s.io/v1
+// Lease in the resolved namespace, named amrelay-<sha256(target)[0:16 hex]>
+// (see leaseName). The name is deterministic from the target name, so the
+// RBAC rules can be scoped with resourceNames and precomputed. The Lease
+// carries the amrelay.target label with the target name for humans
+// (kubectl get leases --show-labels). It travels as a LABEL, not an
+// annotation, because resourcelock.LeaseLock propagates only labels from
+// the lock metadata: LeaseLock.Create builds the object from Name,
+// Namespace and Labels and silently drops LeaseMeta.Annotations.
+//
+// Ownership: one goroutine per target runs a client-go LeaderElector with
+// LeaseDuration = coordination.lease_duration (D), RenewDeadline = 2D/3 and
+// RetryPeriod = D/3 (30 s / 20 s / 10 s with the default), so the owner
+// renews its Lease every RetryPeriod and a replica that stops renewing
+// loses the target after the renew deadline. OnStartedLeading grants the
+// target to the poller (gauge 1, Acquired hook); OnStoppedLeading revokes
+// it (gauge 0, Lost hook). client-go calls OnStoppedLeading on EVERY
+// elector exit, including one that never led, so both the poller side and
+// this side are idempotent. Run returns only after every elector returned
+// (FR-H5): with ReleaseOnCancel the cancellation releases the Leases
+// inside the electors, bounded by the renew deadline, which is why the
+// serve wiring cancels the coordinator in parallel with the dispatcher
+// drain instead of inside its budget.
+//
+// Recovery: after a loss (the elector's Run returned while the context is
+// alive) the goroutine waits one RetryPeriod and starts a NEW elector for
+// the same target, so the replica takes the target back once the Lease is
+// free or expired. The worst-case takeover time after a crash of the old
+// owner is lease_duration; a graceful stop releases at once.
+//
+// Readiness (FR-O2): Run first establishes the channel by asking the
+// Kubernetes API for its version, retrying every RetryPeriod until one
+// attempt succeeds; only then do the electors start, and Ready stays false
+// until then. Outside a cluster the coordinator cannot even be built
+// (rest.InClusterConfig fails), so serve exits at startup.
+//
+// Logging: client-go logs through klog, whose text lines would bypass the
+// structured logger; installKlogBridge redirects klog into slog for the
+// whole process. The elector's own transitions are reported by the
+// coordinator itself at the levels the operator expects ("target acquired"
+// at Info, "target lost" at Warn).
+package coordination
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/leaderelection"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
+	"k8s.io/klog/v2"
+)
+
+// leaseNamePrefix names every Lease of this service, so RBAC and kubectl
+// queries can select them.
+const leaseNamePrefix = "amrelay-"
+
+// targetLabelKey carries the target name on the Lease for humans. See the
+// file comment for why it is a label and not an annotation.
+const targetLabelKey = "amrelay.target"
+
+// inClusterNamespacePath is the namespace file projected into a pod's
+// service account. client-go v0.35 does not export its own constant for
+// this path anymore, and a variable (not a constant) keeps it overridable
+// from tests.
+var inClusterNamespacePath = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+
+// k8sCoordinator implements Coordinator for the k8s type.
+type k8sCoordinator struct {
+	client    kubernetes.Interface
+	namespace string
+	identity  string
+	leaseDur  time.Duration // D: the Lease's duration and the worst-case takeover time
+	renewDur  time.Duration // 2D/3: how long the owner keeps retrying renewals before losing
+	retryDur  time.Duration // D/3: the renewal cadence and the restart delay after a loss
+	targets   []string      // target names in configuration order
+	logger    *slog.Logger
+	hooks     Hooks
+	metrics   *leaseMetrics
+	connected atomic.Bool
+	ownedMu   sync.Mutex
+	owned     map[string]bool // every configured target, false until an elector grants it
+}
+
+// klogBridgeOnce guards the process-global klog redirect: klog's output
+// settings and flag machinery are shared by the whole process, so the bridge
+// must be installed exactly once no matter how many coordinators run.
+var klogBridgeOnce sync.Once
+
+// newK8sCoordinator resolves everything Run needs up front: the client, the
+// namespace, the identity and the elector timings. Errors name the problem
+// and cover the cases configuration validation normally catches, so a
+// hand-built configuration cannot reach the elector in a broken state.
+func newK8sCoordinator(opts Options, logger *slog.Logger, identity string) (Coordinator, error) {
+	cfg := opts.Config
+	if cfg.Coordination.LeaseDuration.Duration <= 0 {
+		return nil, fmt.Errorf("coordination: lease_duration must be positive for k8s coordination, got %s", cfg.Coordination.LeaseDuration.Duration)
+	}
+	leaseDur := cfg.Coordination.LeaseDuration.Duration
+	renewDur := leaseDur * 2 / 3
+	retryDur := leaseDur / 3
+
+	// The holder identity must be unique per replica (two replicas with one
+	// identity would both believe they hold the same Lease); the hostname is
+	// the pod name in Kubernetes, which configuration defaults already fill
+	// in. An empty identity after both sources is a construction error
+	// instead of a silent collision.
+	if identity == "" {
+		host, err := os.Hostname()
+		if err != nil {
+			return nil, fmt.Errorf("coordination: cannot determine the holder identity for k8s coordination: %w", err)
+		}
+		identity = host
+	}
+
+	namespace, err := resolveK8sNamespace(opts.Namespace, cfg.Coordination.Namespace)
+	if err != nil {
+		return nil, err
+	}
+
+	client := opts.Client
+	if client == nil {
+		restCfg, err := rest.InClusterConfig()
+		if err != nil {
+			return nil, fmt.Errorf("coordination: cannot build the kubernetes client for k8s coordination: %w", err)
+		}
+		// The discovery ping carries no context in client-go, so the
+		// per-attempt timeout of the channel probe is enforced by the
+		// client's request timeout. The same bound applies to the elector
+		// requests, where the renew loop applies it anyway; without it a
+		// hanging API server would pile up ping attempts forever.
+		restCfg.Timeout = renewDur
+		client, err = kubernetes.NewForConfig(restCfg)
+		if err != nil {
+			return nil, fmt.Errorf("coordination: cannot build the kubernetes client for k8s coordination: %w", err)
+		}
+	}
+
+	names := make([]string, len(cfg.Targets))
+	for i := range cfg.Targets {
+		names[i] = cfg.Targets[i].Name
+	}
+	// The series of every target exists from construction at 0: ownership
+	// comes from the electors only, and an alerting rule must see the target
+	// before the first grant (see metrics.go).
+	metrics, err := newLeaseMetrics(opts.Registry, names)
+	if err != nil {
+		return nil, err
+	}
+
+	owned := make(map[string]bool, len(names))
+	for _, name := range names {
+		owned[name] = false
+	}
+
+	return &k8sCoordinator{
+		client:    client,
+		namespace: namespace,
+		identity:  identity,
+		leaseDur:  leaseDur,
+		renewDur:  renewDur,
+		retryDur:  retryDur,
+		targets:   names,
+		logger:    logger,
+		hooks:     opts.Hooks,
+		metrics:   metrics,
+		owned:     owned,
+	}, nil
+}
+
+// resolveK8sNamespace picks the Lease namespace: the explicit option, then
+// coordination.namespace, then the service account namespace file. An error
+// is returned when none is available, because guessing a namespace would
+// scatter Leases outside the operator's RBAC scope.
+func resolveK8sNamespace(option, configured string) (string, error) {
+	if option != "" {
+		return option, nil
+	}
+	if configured != "" {
+		return configured, nil
+	}
+	data, err := os.ReadFile(inClusterNamespacePath) // #nosec G304 -- fixed service account path, overridable only by tests
+	if err != nil {
+		return "", fmt.Errorf("coordination: cannot resolve the lease namespace for k8s coordination: set coordination.namespace or run inside a cluster with %s: %w", inClusterNamespacePath, err)
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+// Owns reports the per-target flag the elector callbacks maintain; an
+// unknown target is never owned.
+func (c *k8sCoordinator) Owns(target string) bool {
+	c.ownedMu.Lock()
+	defer c.ownedMu.Unlock()
+	return c.owned[target]
+}
+
+// Ready reports whether the Kubernetes API answered: the channel probe of
+// Run flips it, and the electors start only afterwards (FR-O2).
+func (c *k8sCoordinator) Ready() bool { return c.connected.Load() }
+
+// Run establishes the channel first, then runs one elector loop per target
+// and blocks until every elector has returned. A context that is already
+// cancelled skips the channel entirely: the process is stopping and the
+// poller must not start sessions it would drop at once.
+func (c *k8sCoordinator) Run(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	klogBridgeOnce.Do(func() { installKlogBridge(c.logger) })
+	c.logger.Info("k8s coordination started",
+		"namespace", c.namespace,
+		"identity", c.identity,
+		"lease_duration", c.leaseDur.String(),
+		"targets", len(c.targets))
+
+	c.connectChannel(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+
+	if len(c.targets) == 0 {
+		<-ctx.Done()
+		return
+	}
+
+	var wg sync.WaitGroup
+	for _, target := range c.targets {
+		wg.Add(1)
+		go func(target string) {
+			defer wg.Done()
+			c.runElectorLoop(ctx, target)
+		}(target)
+	}
+	// Shutdown returns only after every elector returned: each elector
+	// releases its Lease on cancellation (ReleaseOnCancel), so when Run
+	// returns the replica no longer holds any target (FR-H5).
+	wg.Wait()
+}
+
+// connectChannel probes the Kubernetes API until one attempt succeeds: on
+// the first success the channel counts as established (Ready, Connected
+// hook) and the electors may start. Failures log at Warn once and at Debug
+// afterwards, so an API server that comes up late cannot flood the log.
+// The call itself is bounded by the client's request timeout (the renew
+// deadline); an injected client is expected to answer promptly.
+func (c *k8sCoordinator) connectChannel(ctx context.Context) {
+	warned := false
+	for ctx.Err() == nil {
+		version, err := c.client.Discovery().ServerVersion()
+		if err == nil {
+			c.connected.Store(true)
+			c.logger.Info("kubernetes api reachable", "version", version.GitVersion)
+			if c.hooks.Connected != nil {
+				c.hooks.Connected()
+			}
+			return
+		}
+		if !warned {
+			c.logger.Warn("kubernetes api not reachable yet", "error", err)
+			warned = true
+		} else {
+			c.logger.Debug("kubernetes api still not reachable", "error", err)
+		}
+		timer := time.NewTimer(c.retryDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+// runElectorLoop runs leader electors for one target until the run context
+// is done. Each elector holds the Lease until it loses it (renewals failed
+// past the renew deadline) or the context is cancelled (ReleaseOnCancel
+// then releases the Lease inside the elector). After a loss it waits one
+// retry period - so a flapping API server cannot spin the loop - and starts
+// a NEW elector: client-go's LeaderElector is single-shot by design (its
+// Run returns after a loss), so taking the target back means electing
+// again.
+func (c *k8sCoordinator) runElectorLoop(ctx context.Context, target string) {
+	lease := leaseName(target)
+	lock := &resourcelock.LeaseLock{
+		LeaseMeta: metav1.ObjectMeta{
+			Namespace: c.namespace,
+			Name:      lease,
+		},
+		Client: c.client.CoordinationV1(),
+		LockConfig: resourcelock.ResourceLockConfig{
+			Identity: c.identity,
+		},
+		Labels: map[string]string{targetLabelKey: target},
+	}
+	for ctx.Err() == nil {
+		elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
+			Lock:            lock,
+			Name:            lease,
+			LeaseDuration:   c.leaseDur,
+			RenewDeadline:   c.renewDur,
+			RetryPeriod:     c.retryDur,
+			ReleaseOnCancel: true,
+			Callbacks: leaderelection.LeaderCallbacks{
+				OnStartedLeading: func(context.Context) { c.markOwned(target) },
+				OnStoppedLeading: func() { c.markNotOwned(target) },
+			},
+		})
+		if err != nil {
+			// The timings derive from the validated lease_duration and
+			// satisfy the elector's invariants (LeaseDuration >
+			// RenewDeadline > RetryPeriod), so a rejection is a programming
+			// bug: stop the target's loop instead of spin-retrying.
+			c.logger.Error("cannot build the leader elector", "target", target, "error", err)
+			return
+		}
+		// Run returns when the context is done or the Lease was lost; in
+		// both cases the elector already ran its callbacks (including
+		// OnStoppedLeading) and, while it held the Lease, attempted the
+		// release.
+		elector.Run(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		timer := time.NewTimer(c.retryDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+// markOwned records the grant (the elector's OnStartedLeading): the flag,
+// the gauge and the Acquired hook hand the target to the poller. Runs on
+// the elector's callback goroutine.
+func (c *k8sCoordinator) markOwned(target string) {
+	c.ownedMu.Lock()
+	c.owned[target] = true
+	c.ownedMu.Unlock()
+	c.metrics.set(target, true)
+	c.logger.Info("target acquired", "target", target, "lease", leaseName(target))
+	if c.hooks.Acquired != nil {
+		c.hooks.Acquired(target)
+	}
+}
+
+// markNotOwned records a revocation (the elector's OnStoppedLeading).
+// client-go calls the callback on every elector exit, even one that never
+// led, so the flag and the gauge are already consistent for those exits and
+// only the log and the Lost hook could double-fire; the hook is delivered
+// on every exit anyway (the poller treats a redundant loss as a no-op),
+// while the Warn record stays tied to a real ownership transition.
+func (c *k8sCoordinator) markNotOwned(target string) {
+	c.ownedMu.Lock()
+	wasOwned := c.owned[target]
+	c.owned[target] = false
+	c.ownedMu.Unlock()
+	c.metrics.set(target, false)
+	if wasOwned {
+		c.logger.Warn("target lost", "target", target, "lease", leaseName(target))
+	}
+	if c.hooks.Lost != nil {
+		c.hooks.Lost(target)
+	}
+}
+
+// leaseName maps a target onto its Lease name: amrelay- plus the first 16
+// hex characters of the SHA-256 of the target name. The rule is
+// deterministic so every replica computes the same name and RBAC can be
+// scoped with resourceNames; reference values: billing ->
+// amrelay-0c95c7ece1ce1a97, network -> amrelay-3009be769fb8f956, payments
+// -> amrelay-df384ae97c77ad30.
+func leaseName(target string) string {
+	sum := sha256.Sum256([]byte(target))
+	return leaseNamePrefix + hex.EncodeToString(sum[:])[:16]
+}
+
+// klogWriter bridges klog's text records into the structured logger: klog
+// is a global text logger (client-go and the elector log through it), and
+// its raw lines would break amrelay's JSON/text records. One klog write is
+// one record; the severity prefix of the header picks the slog level (E ->
+// Error, W -> Warn, everything else -> Debug: amrelay reports the elector's
+// transitions itself at Info/Warn, so klog's own lines are background
+// detail), and every record carries component=klog.
+type klogWriter struct {
+	logger *slog.Logger
+}
+
+// Write implements io.Writer for klog's output. It never fails: a broken
+// bridge must not take client-go's logging down with it.
+func (w klogWriter) Write(p []byte) (int, error) {
+	line := strings.TrimSuffix(string(p), "\n")
+	level, message, _ := parseKlogRecord(line)
+	switch level {
+	case 'E':
+		w.logger.Error(message, "component", "klog")
+	case 'W':
+		w.logger.Warn(message, "component", "klog")
+	default:
+		w.logger.Debug(message, "component", "klog")
+	}
+	return len(p), nil
+}
+
+// parseKlogRecord splits one klog text record into its severity and its
+// message. The header is "Lmmdd hh:mm:ss.uuuuuu threadid file:line]" before
+// the message; a record without such a header passes through unparsed.
+func parseKlogRecord(line string) (byte, string, bool) {
+	if len(line) == 0 {
+		return 0, line, false
+	}
+	level := line[0]
+	if !strings.ContainsRune("IWEF", rune(level)) {
+		return 0, line, false
+	}
+	const headerEnd = "] "
+	idx := strings.Index(line, headerEnd)
+	if idx < 0 {
+		return 0, line, false
+	}
+	return level, line[idx+len(headerEnd):], true
+}
+
+// installKlogBridge redirects every klog severity into the writer. The
+// settings are process-global like klog itself: LogToStderr(false) stops
+// klog's stderr writes, one_output makes klog write each record once
+// (without it a record is re-written to every lower severity's destination),
+// and stderrthreshold=FATAL keeps the error records from mirroring to
+// stderr under the redirect. The flags are registered on a private flag set
+// so amrelay's own flag parsing stays untouched. klog writes records
+// straight through to the writer, so no flush is needed.
+func installKlogBridge(logger *slog.Logger) {
+	klogFlags := flag.NewFlagSet("klog", flag.ContinueOnError)
+	klog.InitFlags(klogFlags)
+	_ = klogFlags.Set("one_output", "true")
+	_ = klogFlags.Set("stderrthreshold", "FATAL")
+	klog.LogToStderr(false)
+	klog.SetOutput(klogWriter{logger: logger})
+}
