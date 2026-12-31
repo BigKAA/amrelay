@@ -888,6 +888,31 @@ func TestAlertsTLS(t *testing.T) {
 	})
 }
 
+// TestFailOverDecidesByConnection pins the replay decision of
+// single-request operations: a GET is always retried on the next URL after
+// any failure, and a write is retried exactly when the transport never
+// handed a connection to the attempt (the httptrace GotConn hook did not
+// fire), because then not a single byte of the request was written anywhere.
+// Once a connection was handed over the write is never replayed, whatever
+// the error looks like: the error type plays no role in the decision.
+func TestFailOverDecidesByConnection(t *testing.T) {
+	if !failOver(http.MethodGet, false) || !failOver(http.MethodGet, true) {
+		t.Error("a GET must be retried on the next URL after any failure")
+	}
+	if !failOver(http.MethodPost, false) {
+		t.Error("a write without a handed-over connection must be retried on the next URL")
+	}
+	if !failOver(http.MethodDelete, false) {
+		t.Error("a write without a handed-over connection must be retried on the next URL")
+	}
+	if failOver(http.MethodPost, true) {
+		t.Error("a POST whose connection was handed over must never be replayed")
+	}
+	if failOver(http.MethodDelete, true) {
+		t.Error("a DELETE whose connection was handed over must never be replayed")
+	}
+}
+
 // TestNewRejectsInvalidOptions walks every rejected Options shape. Error
 // texts must never carry secret values.
 func TestNewRejectsInvalidOptions(t *testing.T) {

@@ -1,5 +1,5 @@
 // Package alertmanager implements a client for the Alertmanager HTTP API v2
-// (GET /api/v2/alerts) with union semantics for HA clusters.
+// with union semantics for HA clusters.
 //
 // One target may list several URLs that together form a single Alertmanager
 // HA cluster. Alerts queries every URL in parallel and returns the union of
@@ -15,6 +15,24 @@
 // is an operator action and should show at once), otherwise the first
 // response in configured URL order wins.
 //
+// The silence calls (Silences, GetSilence, CreateSilence, DeleteSilence) and
+// the facade forwarder (Forward) are single-request operations: they try the
+// URLs in configured order instead of racing them. A GET may be replayed on
+// the next URL after any failure (reads have no side effects, and one HA
+// member can lag or be down while another answers). A write is replayed on
+// the next URL only when the transport never handed a connection to that
+// attempt: the connection, not the error type, decides. The transport hands
+// a connection to the request only after the TLS handshake, strictly before
+// the first byte of the request is written, so no handed-over connection
+// means not a single byte of the request was written anywhere and replaying
+// it on the next member is safe. Afterwards it is never replayed, because
+// Alertmanager may have applied it and a replay could hold two silences for
+// one request. (Under TLS 1.3 a server alert demanding a client certificate
+// completes the handshake on the client first and surfaces only when the
+// answer is read, so such a write was already sent on the connection and is
+// not replayed either.) When every URL failed, these operations return an
+// error wrapping ErrAllDown with the last failure as the cause.
+//
 // The optional Filter is passed to Alertmanager as the filter query parameter
 // (a matchers string such as team="ops"). Very old Alertmanager versions
 // ignore unknown query parameters, so on those the filter silently does
@@ -22,6 +40,7 @@
 package alertmanager
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -29,10 +48,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/BigKAA/amrelay/internal/httpx"
@@ -269,18 +290,36 @@ func (c *Client) fetchAlerts(ctx context.Context, base string) ([]Alert, time.Du
 	return alerts, time.Since(start), nil
 }
 
-// newRequest builds the GET request for one base URL: headers, auth and the
-// alerts URL with its query parameters.
+// newRequest builds the GET alerts request for one base URL: the alerts URL
+// with its query parameters, plus the headers every request of this client
+// shares.
 func (c *Client) newRequest(ctx context.Context, base string) (*http.Request, error) {
 	target, err := buildAlertsURL(base, c.filter)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	return c.newHTTPRequest(ctx, http.MethodGet, target, nil, "")
+}
+
+// newHTTPRequest builds one request against the given absolute target URL
+// with the headers every call of this client shares: Accept, the optional
+// Content-Type for a body, User-Agent, the configured basic or bearer
+// credentials and the custom headers. Custom headers go last in sorted key
+// order, so a custom Authorization header deliberately overrides the
+// built-in auth header - the same rule the poll request has always applied.
+func (c *Client) newHTTPRequest(ctx context.Context, method, targetURL string, body []byte, contentType string) (*http.Request, error) {
+	var payload io.Reader
+	if len(body) > 0 {
+		payload = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, payload)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	if len(body) > 0 && contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
 	if c.userAgent != "" {
 		req.Header.Set("User-Agent", c.userAgent)
 	}
@@ -289,12 +328,153 @@ func (c *Client) newRequest(ctx context.Context, base string) (*http.Request, er
 	} else if c.bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
 	}
-	// Custom headers go last in sorted key order, so a custom Authorization
-	// header deliberately overrides the built-in auth header.
 	for _, name := range c.headerNames {
 		req.Header.Set(name, c.headers[name])
 	}
 	return req, nil
+}
+
+// rawResponse is the envelope of one answered request: status code, content
+// type and body, read under the shared response cap.
+type rawResponse struct {
+	statusCode  int
+	contentType string
+	body        []byte
+}
+
+// callOne performs one request against one base URL of the target. A
+// non-2xx answer becomes an *UpstreamError, and the envelope is still
+// returned carrying the status, content type and body, so the facade can
+// pass a rejected answer through byte-for-byte. Transport errors are
+// returned as they came: url.Error names the URL and wraps the cause
+// (timeout, canceled context, connection refused) and carries no secrets.
+//
+// The second return value reports whether the transport handed a connection
+// to this attempt (the httptrace GotConn hook fired). The transport hands a
+// connection over only once it is established, that is after the TLS
+// handshake, and it does so strictly before the first byte of the request is
+// written; a dial, DNS or handshake failure never calls the hook. So
+// !gotConn means not a single byte of this request was written anywhere,
+// which is the fact the write replay policy needs. WithClientTrace layers
+// the hook over any trace already in the context, so a caller's own hooks
+// keep working.
+func (c *Client) callOne(ctx context.Context, method, base, pathAndQuery string, body []byte, contentType string) (*rawResponse, bool, error) {
+	target, err := joinURL(base, pathAndQuery)
+	if err != nil {
+		return nil, false, err
+	}
+	// The hook fires on the transport goroutine and the flag is read after
+	// Do returned, so the store goes through an atomic.
+	var gotConn atomic.Bool
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
+	})
+	req, err := c.newHTTPRequest(traceCtx, method, target, body, contentType)
+	if err != nil {
+		return nil, false, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, gotConn.Load(), err
+	}
+	data, readErr := readLimited(resp.Body, maxBodyBytes)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return nil, gotConn.Load(), fmt.Errorf("read response body: %w", readErr)
+	}
+	env := &rawResponse{
+		statusCode:  resp.StatusCode,
+		contentType: resp.Header.Get("Content-Type"),
+		body:        data,
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		// Redirects carry no error message: they come from a proxy or a
+		// wrong path, not from Alertmanager's API.
+		message := ""
+		if resp.StatusCode >= http.StatusBadRequest {
+			message = upstreamMessage(data)
+		}
+		return env, gotConn.Load(), &UpstreamError{StatusCode: resp.StatusCode, Message: message}
+	}
+	return env, gotConn.Load(), nil
+}
+
+// singleRequest performs one request against the target's URLs in configured
+// order, with the failover policy of single-request operations described in
+// the package comment. It returns the envelope of the last attempt that
+// produced a response (nil when no server ever answered) and the error: nil
+// on the first 2xx, an *UpstreamError when a server answered with a non-2xx
+// status and the policy stopped there, or an error wrapping ErrAllDown with
+// the last failure as its cause when no URL produced a usable answer.
+func (c *Client) singleRequest(ctx context.Context, method, pathAndQuery string, body []byte, contentType string) (*rawResponse, error) {
+	var lastResp *rawResponse
+	var lastErr error
+	for _, base := range c.urls {
+		if err := ctx.Err(); err != nil {
+			// Cancellation is shutdown, not an outage: report it as such and
+			// keep ErrAllDown out of the picture.
+			return lastResp, err
+		}
+		resp, gotConn, err := c.callOne(ctx, method, base, pathAndQuery, body, contentType)
+		if err == nil {
+			return resp, nil
+		}
+		lastResp, lastErr = resp, err
+		if !failOver(method, gotConn) {
+			// A write whose connection was handed over reached a server and
+			// failed there: replaying it on another member could duplicate
+			// the effect.
+			return lastResp, err
+		}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return lastResp, ctxErr
+	}
+	// Wrap the last error so the operator sees why the target is unreachable
+	// and errors.Is(err, ErrAllDown) matches; the second %w keeps an
+	// UpstreamError detectable through errors.As for the callers that must
+	// surface Alertmanager's own answer.
+	return lastResp, fmt.Errorf("%w: %w", ErrAllDown, lastErr)
+}
+
+// failOver reports whether the next URL should be tried after a failed
+// attempt: always for a GET (reads have no side effects, and one HA member
+// can lag or be down while another answers), and for a write only when the
+// transport never handed a connection to it. The connection, not the error
+// type, decides: the transport hands a connection to the request only after
+// the TLS handshake, strictly before the first byte of the request is
+// written, so no handed-over connection means not a single byte of the
+// request was written anywhere and replaying it on the next member is safe.
+// Once a connection was handed over the write is never replayed, whatever
+// the error, because Alertmanager may have applied it and a replay could
+// hold two silences for one request. This includes the TLS 1.3 shape where
+// a server alert demanding a client certificate completes the handshake on
+// the client first and surfaces when the answer is read: the request was
+// already written on that connection.
+func failOver(method string, gotConn bool) bool {
+	if method == http.MethodGet {
+		return true
+	}
+	return !gotConn
+}
+
+// joinURL appends a path with an optional raw query to a base URL, keeping a
+// path prefix of the base. The query string is carried over byte-for-byte:
+// Forward must forward the caller's query unchanged.
+func joinURL(base, pathAndQuery string) (string, error) {
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", fmt.Errorf("alertmanager: cannot parse url: %w", err)
+	}
+	ref, err := url.Parse(pathAndQuery)
+	if err != nil {
+		// The raw string is not echoed: it is caller input and may carry
+		// junk crafted for log injection.
+		return "", errors.New("alertmanager: cannot parse request path")
+	}
+	u.Path = strings.TrimSuffix(u.Path, "/") + ref.Path
+	u.RawQuery = ref.RawQuery
+	return u.String(), nil
 }
 
 // buildAlertsURL renders <base>/api/v2/alerts, keeping a path prefix of the

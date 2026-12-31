@@ -346,6 +346,28 @@ func (t *Tracker) TrackedFingerprints() map[string]struct{} {
 	return out
 }
 
+// Present returns the alerts currently present - the entries that are not
+// in the missing countdown - as a fresh slice sorted by relayed
+// fingerprint, the same set Counts() totals. The silence management API of
+// fork mode reads it to resolve a fingerprint into an alert's original
+// labels: decorated alerts carry their pristine Alertmanager labels in
+// SourceLabels, raw alerts keep their labels in Labels. The alert values
+// are copies; the label maps are shared with the tracker, so callers must
+// not modify the returned alerts. Must be called from the goroutine that
+// owns the tracker (see the package comment) - or on a published copy of
+// the entries (the poller publishes one after every successful poll).
+func (t *Tracker) Present() []alertmanager.Alert {
+	out := make([]alertmanager.Alert, 0, len(t.entries))
+	for _, e := range t.entries {
+		if e.missing != 0 {
+			continue
+		}
+		out = append(out, e.alert)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Fingerprint < out[j].Fingerprint })
+	return out
+}
+
 // Reset drops the whole state without producing events. It is used when
 // this replica stops owning the target (the replica coordination of a later
 // phase hands the target over to another replica): the stale state must

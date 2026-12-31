@@ -34,10 +34,11 @@
 // amrelay_poll_total{result="partial"} series.
 //
 // Concurrency: one goroutine owns one tracker (a tracker is not safe for
-// concurrent use) and copies Counts() into the snapshot it owns. The only
-// state shared with other goroutines is the per-target snapshot published
-// through an atomic pointer and the Prometheus metrics, both safe for
-// lock-free reads (FR-O3): telemetry reads Statuses without waiting on any
+// concurrent use) and copies Counts() and Present() into the snapshots it
+// owns. The only state shared with other goroutines is the per-target
+// status and alert snapshots published through atomic pointers and the
+// Prometheus metrics, all safe for lock-free reads (FR-O3): telemetry and
+// the silence API read Statuses, Alerts and Client without waiting on any
 // worker lock.
 package poller
 
@@ -102,7 +103,7 @@ type Poller struct {
 }
 
 // targetWorker is the per-target state: the client, label merger and tracker
-// it owns, the published snapshot, and the loop bookkeeping owned by its
+// it owns, the published snapshots, and the loop bookkeeping owned by its
 // goroutine.
 type targetWorker struct {
 	name     string
@@ -113,6 +114,10 @@ type targetWorker struct {
 	refresh  time.Duration
 
 	snapshot atomic.Pointer[Status]
+	// alerts is the published alert snapshot: the present alerts after the
+	// last successful poll, with final labels and source fields. It is
+	// replaced wholesale, never mutated, and empty before the first success.
+	alerts atomic.Pointer[[]alertmanager.Alert]
 
 	// Everything below is owned by the target goroutine only.
 	failures    int       // consecutive polls with every URL down
@@ -228,6 +233,8 @@ func newTargetWorker(cfg *config.Config, t *config.Target, userAgent string, log
 		refresh:  cfg.RefreshInterval.Duration,
 	}
 	w.snapshot.Store(initialStatus(t))
+	empty := []alertmanager.Alert{}
+	w.alerts.Store(&empty)
 	return w, nil
 }
 
@@ -287,6 +294,47 @@ func (p *Poller) Statuses() []Status {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Target < out[j].Target })
 	return out
+}
+
+// Alerts returns the alert snapshot of one target: the alerts that were
+// present after the last successful poll, with the final labels applied and
+// the pristine Alertmanager labels and fingerprint in the source fields,
+// sorted by relayed fingerprint (the tracker's Present order). A failed poll
+// never replaces the snapshot: the caller keeps seeing the last known alert
+// set, the same rule the status snapshot follows. Before the first
+// successful poll the snapshot is an empty slice.
+//
+// The slice is returned as it is stored and is replaced wholesale by the
+// next successful poll, so callers must treat it as read-only: reading is
+// safe from any goroutine, mutating is not.
+func (p *Poller) Alerts(target string) ([]alertmanager.Alert, bool) {
+	w, ok := p.worker(target)
+	if !ok {
+		return nil, false
+	}
+	return *w.alerts.Load(), true
+}
+
+// Client returns the Alertmanager client of one target, for the silence
+// calls of the API handlers. *alertmanager.Client is safe for concurrent
+// use: the handlers share it with the target's polling goroutine. Unknown
+// targets report false.
+func (p *Poller) Client(target string) (*alertmanager.Client, bool) {
+	w, ok := p.worker(target)
+	if !ok {
+		return nil, false
+	}
+	return w.client, true
+}
+
+// worker finds the target worker by name.
+func (p *Poller) worker(target string) (*targetWorker, bool) {
+	for _, w := range p.targets {
+		if w.name == target {
+			return w, true
+		}
+	}
+	return nil, false
 }
 
 // run polls immediately and then on every interval tick until ctx is done.
@@ -405,6 +453,12 @@ func (w *targetWorker) applySuccessfulPoll(start time.Time, alerts []alertmanage
 	firing, suppressed := w.tracker.Counts()
 	w.firing, w.suppressed = firing, suppressed
 	status.Firing, status.Suppressed = firing, suppressed
+
+	// Publish the alert snapshot on the same success path as the counts:
+	// Present is exactly the set Counts() totals, with the final labels and
+	// the source fields the merger recorded.
+	present := w.tracker.Present()
+	w.alerts.Store(&present)
 
 	if len(batch) == 0 {
 		return

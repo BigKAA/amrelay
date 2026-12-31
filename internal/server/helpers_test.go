@@ -62,6 +62,29 @@ func tlsClient(clientCert *tls.Certificate) *http.Client {
 	}
 }
 
+// tlsClientTrustingCA returns a client that fully verifies the server
+// certificate against the given CA PEM file (no InsecureSkipVerify).
+// clientCert may be nil.
+func tlsClientTrustingCA(t *testing.T, caFile string, clientCert *tls.Certificate) *http.Client {
+	t.Helper()
+	data, err := os.ReadFile(caFile) // #nosec G304 -- test-generated CA path
+	if err != nil {
+		t.Fatalf("read ca file %s: %v", caFile, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(data) {
+		t.Fatalf("ca file %s contains no PEM certificates", caFile)
+	}
+	cfg := &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	if clientCert != nil {
+		cfg.Certificates = []tls.Certificate{*clientCert}
+	}
+	return &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: cfg},
+	}
+}
+
 // testCertBundle holds file paths of a freshly generated PKI plus the client
 // certificate ready for use in a TLS client.
 type testCertBundle struct {

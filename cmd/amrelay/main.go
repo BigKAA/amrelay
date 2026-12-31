@@ -22,12 +22,16 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/BigKAA/amrelay/internal/auth"
 	"github.com/BigKAA/amrelay/internal/config"
 	"github.com/BigKAA/amrelay/internal/dispatcher"
+	"github.com/BigKAA/amrelay/internal/facade"
+	"github.com/BigKAA/amrelay/internal/limit"
 	"github.com/BigKAA/amrelay/internal/logging"
 	"github.com/BigKAA/amrelay/internal/poller"
 	"github.com/BigKAA/amrelay/internal/reconcile"
 	"github.com/BigKAA/amrelay/internal/server"
+	"github.com/BigKAA/amrelay/internal/silences"
 	"github.com/BigKAA/amrelay/internal/state"
 )
 
@@ -164,9 +168,36 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	logger := logging.New(cfg.Log.Level, cfg.Log.Format, cfg.SecretValues())
 	slog.SetDefault(logger)
 
+	// The authenticator guards every route of the main API server; the
+	// telemetry server stays unauthenticated by design. Construction cannot
+	// fail for a validated configuration - the error path exists for
+	// hand-built or hand-edited configurations and follows the usual
+	// cannot-start exit.
+	authenticator, err := auth.New(cfg.API.Auth)
+	if err != nil {
+		logger.Error("cannot start api server", "error", err)
+		return 1
+	}
+
+	// Fork-mode incompatibility warnings, once each at startup: the facade
+	// callers are keep's Prometheus provider, which authenticates with basic
+	// auth only and presents no client certificate. A bearer-only facade or
+	// an mTLS API rejects that provider before the relay can do its job, and
+	// the operator must see it at start, not as a mysterious 401 later.
+	if cfg.Mode == state.ModeFork {
+		if cfg.API.Auth.Type == auth.TypeBearer {
+			logger.Warn("the fork's Prometheus provider can only authenticate with basic auth; the facade will reject it with 401")
+		}
+		if cfg.API.TLS.ClientCAFile != "" {
+			logger.Warn("the fork's Prometheus provider presents no client certificate; client_ca_file will reject it during the TLS handshake",
+				"client_ca_file", cfg.API.TLS.ClientCAFile)
+		}
+	}
+
 	ready := &atomic.Bool{}
 
-	// Telemetry first: it is the dependency-free server (FR-O3).
+	// Telemetry first: constructed and started before anything else, it is
+	// the dependency-free server (FR-O3).
 	telemetry, err := server.NewTelemetry(server.TelemetryOptions{
 		Listen:   cfg.Telemetry.Listen,
 		Ready:    ready.Load,
@@ -182,23 +213,42 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	ready.Store(true) // readiness once the configuration is loaded and telemetry is up
 	logger.Info("telemetry server started", "addr", telemetry.Addr().String())
 
-	api, err := server.NewAPI(server.APIOptions{
+	// Everything below is constructed before it is started: the API routes
+	// must all be registered before api.Start (mutating a serving mux is
+	// unsafe), and the route handlers need the poller and the dispatcher,
+	// so the working components are built while both servers are still
+	// dark. failStart is the one failure path of that phase: it stops what
+	// is already serving and exits. The dispatcher is deliberately NOT shut
+	// down there - on every path below it is constructed but never started,
+	// so it has no queues to drain and its Shutdown would only re-drain
+	// events that were never enqueued (the poller that produces them starts
+	// later).
+	var api *server.API
+	failStart := func(message string, err error) int {
+		logger.Error(message, "error", err)
+		ready.Store(false)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
+		defer cancel()
+		if api != nil {
+			// A constructed API server is shut down whether it was started
+			// or not: Shutdown closes the bound listener either way.
+			_ = api.Shutdown(shutdownCtx)
+		}
+		_ = telemetry.Shutdown(shutdownCtx)
+		return 1
+	}
+
+	api, err = server.NewAPI(server.APIOptions{
 		Listen:       cfg.API.Listen,
 		CertFile:     cfg.API.TLS.CertFile,
 		KeyFile:      cfg.API.TLS.KeyFile,
 		ClientCAFile: cfg.API.TLS.ClientCAFile,
+		Authenticate: authenticator.Wrap,
 		Logger:       logger,
 	})
 	if err != nil {
-		logger.Error("cannot start api server", "error", err)
-		ready.Store(false)
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
-		defer cancel()
-		_ = telemetry.Shutdown(shutdownCtx)
-		return 1
+		return failStart("cannot start api server", err)
 	}
-	api.Start()
-	logger.Info("api server started", "addr", api.Addr().String())
 
 	// One Keep client serves the event delivery and the reconciliation
 	// queries: all targets talk to the same Keep, so one connection pool and
@@ -208,21 +258,15 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	// through the default sender factory.
 	client, err := dispatcher.NewKeepClient(cfg, "amrelay/"+version)
 	if err != nil {
-		logger.Error("cannot start keep client", "error", err)
-		ready.Store(false)
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
-		defer cancel()
-		_ = api.Shutdown(shutdownCtx)
-		_ = telemetry.Shutdown(shutdownCtx)
-		return 1
+		return failStart("cannot start keep client", err)
 	}
 
 	// The dispatcher delivers the alert events to Keep: one worker per
-	// target with a bounded queue. It is built and started before the
-	// poller, so the first batch never finds it unprepared. The delivery
-	// route follows the relay mode: classic posts webhook messages, fork
-	// posts Keep-native DTO lists (dispatcher.New derives both from
-	// cfg.Mode). Every target shares the client built above.
+	// target with a bounded queue. It is started only after the API server,
+	// so the first batch never finds it unprepared while the routes are
+	// already live. The delivery route follows the relay mode: classic posts
+	// webhook messages, fork posts Keep-native DTO lists (dispatcher.New
+	// derives both from cfg.Mode). Every target shares the client above.
 	d, err := dispatcher.New(dispatcher.Options{
 		Config:    cfg,
 		Registry:  telemetry.Registry(),
@@ -230,15 +274,8 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		NewSender: dispatcher.SharedSender(client),
 	})
 	if err != nil {
-		logger.Error("cannot start dispatcher", "error", err)
-		ready.Store(false)
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
-		defer cancel()
-		_ = api.Shutdown(shutdownCtx)
-		_ = telemetry.Shutdown(shutdownCtx)
-		return 1
+		return failStart("cannot start dispatcher", err)
 	}
-	d.Start()
 
 	// The reconciler closes the alerts Keep still shows as active while
 	// Alertmanager no longer reports them (FR-R1). It is built once and its
@@ -259,14 +296,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 			Logger:   logger,
 		})
 		if err != nil {
-			logger.Error("cannot start reconciler", "error", err)
-			ready.Store(false)
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
-			defer cancel()
-			_ = d.Shutdown(shutdownCtx)
-			_ = api.Shutdown(shutdownCtx)
-			_ = telemetry.Shutdown(shutdownCtx)
-			return 1
+			return failStart("cannot start reconciler", err)
 		}
 		reconcileHook = rec.AfterPoll
 		for _, t := range cfg.Targets {
@@ -292,15 +322,46 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		Reconcile: reconcileHook,
 	})
 	if err != nil {
-		logger.Error("cannot start poller", "error", err)
-		ready.Store(false)
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
-		defer cancel()
-		_ = d.Shutdown(shutdownCtx)
-		_ = api.Shutdown(shutdownCtx)
-		_ = telemetry.Shutdown(shutdownCtx)
-		return 1
+		return failStart("cannot start poller", err)
 	}
+
+	// Fork mode adds the silence management API and the Alertmanager facade
+	// to the API server (FR-S6, FR-S8): classic mode registers none of
+	// these routes, so /api/v1/* and /am/* answer the mux's own 404 there.
+	// Both surfaces call the same Alertmanager upstreams and buffer whole
+	// answers, so they share ONE process-wide upstream limiter: the combined
+	// width of facade forwards and silence API calls stays bounded by a
+	// single number.
+	if cfg.Mode == state.ModeFork {
+		upstreamLimiter := limit.New(limit.MaxConcurrentForwards)
+		silenceAPI, err := silences.New(silences.Options{
+			Poller:   p,
+			Registry: telemetry.Registry(),
+			Logger:   logger,
+			Limiter:  upstreamLimiter,
+		})
+		if err != nil {
+			return failStart("cannot start silence api", err)
+		}
+		facadeHandler, err := facade.New(facade.Options{
+			Poller:   p,
+			Registry: telemetry.Registry(),
+			Logger:   logger,
+			Limiter:  upstreamLimiter,
+		})
+		if err != nil {
+			return failStart("cannot start facade", err)
+		}
+		silenceAPI.Register(api)
+		facadeHandler.Mount(api)
+	}
+
+	// Registration is complete: bring the components up in the same order
+	// as before - API first (its listener is already bound, requests queued
+	// during startup simply wait), then the dispatcher, then the poller.
+	api.Start()
+	logger.Info("api server started", "addr", api.Addr().String())
+	d.Start()
 
 	pollCtx, cancelPoll := context.WithCancel(ctx)
 	defer cancelPoll()
