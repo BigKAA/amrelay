@@ -171,8 +171,9 @@ func TestStatusBuildInfoShape(t *testing.T) {
 	}
 }
 
-// An unknown path under the prefix answers 404 not_found in the envelope,
-// and a wrong method answers 405 method_not_allowed with Allow: GET.
+// An unknown path under the prefix answers 404 not_found in the envelope
+// for any method - the catch-all never inspects the method - and a wrong
+// method on a real endpoint answers 405 method_not_allowed with Allow: GET.
 func TestStatusEndpointErrors(t *testing.T) {
 	tel := newStatusTelemetry(t)
 
@@ -187,6 +188,21 @@ func TestStatusEndpointErrors(t *testing.T) {
 	}
 	if notFound.Status != "error" || notFound.ErrorType != "not_found" {
 		t.Errorf("404 answer = %+v, want error/not_found", notFound)
+	}
+
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		code, body, _ := requestOnce(t, plainClient(), method,
+			"http://"+hostPort(tel.Addr())+"/api/v1/status/nope")
+		if code != http.StatusNotFound {
+			t.Errorf("%s unknown path = %d, want 404 regardless of the method", method, code)
+		}
+		var notFound endpointError
+		if err := json.Unmarshal([]byte(body), &notFound); err != nil {
+			t.Fatalf("decode %s 404 answer %q: %v", method, body, err)
+		}
+		if notFound.Status != "error" || notFound.ErrorType != "not_found" {
+			t.Errorf("%s 404 answer = %+v, want error/not_found", method, notFound)
+		}
 	}
 
 	code, body, header := requestOnce(t, plainClient(), http.MethodPost,
