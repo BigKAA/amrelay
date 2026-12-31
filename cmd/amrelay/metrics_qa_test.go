@@ -101,6 +101,7 @@ telemetry:
 	// The closed set of amrelay_ families: histogram auxiliary series are
 	// part of amrelay_poll_duration_seconds; anything else is a phase leak.
 	// The failed and dropped counters appear only after the first loss.
+	// amrelay_lease_active belongs to the replica coordination.
 	allowed := map[string]bool{
 		"amrelay_poll_total":                   true,
 		"amrelay_poll_duration_seconds":        true,
@@ -112,6 +113,7 @@ telemetry:
 		"amrelay_events_failed_total":          true,
 		"amrelay_events_dropped_total":         true,
 		"amrelay_queue_depth":                  true,
+		"amrelay_lease_active":                 true,
 	}
 	for _, line := range strings.Split(body, "\n") {
 		if !strings.HasPrefix(line, "amrelay_") {
