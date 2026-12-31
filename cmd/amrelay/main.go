@@ -428,12 +428,14 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 			owned++
 		}
 	}
+	// The wiring log stays at the type and the target counts: the k8s
+	// coordinator logs the resolved namespace, identity and lease duration
+	// itself at the start of Run, and for none/static the identity and the
+	// lease duration play no role.
 	logger.Info("coordination started",
 		"type", cfg.Coordination.Type,
 		"owned", owned,
-		"targets", len(cfg.Targets),
-		"identity", cfg.Coordination.Identity,
-		"lease_duration", cfg.Coordination.LeaseDuration.Duration.String())
+		"targets", len(cfg.Targets))
 
 	pollCtx, cancelPoll := context.WithCancel(ctx)
 	defer cancelPoll()
