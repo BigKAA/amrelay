@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // targetNamePattern constrains target names (Prometheus-job-like identifiers).
@@ -153,8 +154,10 @@ func (c *Config) coordinationProblems() []string {
 		p = append(p, fmt.Sprintf("coordination.type must be one of %s, got %q", joinOr(coordinationTypes), coord.Type))
 	}
 	if coord.Identity != "" {
-		if len(coord.Identity) > maxCoordinationIdentityLength {
-			p = append(p, fmt.Sprintf("coordination.identity must be at most %d characters, got %d", maxCoordinationIdentityLength, len(coord.Identity)))
+		// The limit is stated in characters, not bytes: a multi-byte identity
+		// must not be rejected while a shorter-looking one slips through.
+		if runes := utf8.RuneCountInString(coord.Identity); runes > maxCoordinationIdentityLength {
+			p = append(p, fmt.Sprintf("coordination.identity must be at most %d characters, got %d", maxCoordinationIdentityLength, runes))
 		}
 		if strings.ContainsFunc(coord.Identity, isControlRune) {
 			// The identity is not echoed: control characters in it could
@@ -176,8 +179,10 @@ func (c *Config) coordinationProblems() []string {
 	return p
 }
 
-// isControlRune reports whether r is a control character (C0 and DEL).
-func isControlRune(r rune) bool { return r < 0x20 || r == 0x7f }
+// isControlRune reports whether r is a control character (C0, C1 and DEL).
+// The C1 range (U+0080..U+009F) hides in multi-byte UTF-8 but controls
+// terminals and log parsers just like C0.
+func isControlRune(r rune) bool { return r < 0x20 || (r >= 0x7f && r <= 0x9f) }
 
 // serverProblems validates the api and telemetry server sections.
 func (c *Config) serverProblems() []string {

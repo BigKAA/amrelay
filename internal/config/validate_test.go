@@ -101,8 +101,10 @@ func TestValidateProblems(t *testing.T) {
 		}, "provider_id"},
 		{"bad coordination type", func(c *Config) { c.Coordination.Type = "raft" }, "coordination"},
 		{"identity too long", func(c *Config) { c.Coordination.Identity = strings.Repeat("a", 129) }, "at most 128 characters"},
+		{"identity too long in multi-byte runes", func(c *Config) { c.Coordination.Identity = strings.Repeat("ж", 129) }, "at most 128 characters"},
 		{"identity with control character", func(c *Config) { c.Coordination.Identity = "replica\n1" }, "control characters"},
 		{"identity with DEL", func(c *Config) { c.Coordination.Identity = "repl\x7fa" }, "control characters"},
+		{"identity with C1 control character", func(c *Config) { c.Coordination.Identity = "repl\u0085a" }, "control characters"},
 		{"zero lease duration", func(c *Config) { c.Coordination.LeaseDuration = Duration{} }, "lease_duration"},
 		{"static without shard count", func(c *Config) { c.Coordination.Type = "static" }, "shard_count"},
 		{"static shard index out of range", func(c *Config) {
@@ -219,6 +221,24 @@ func TestValidateValidVariants(t *testing.T) {
 		cfg.Coordination.Identity = strings.Repeat("a", 128)
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("128 character identity rejected: %v", err)
+		}
+	})
+
+	t.Run("identity at the length limit in multi-byte runes", func(t *testing.T) {
+		cfg := validConfig(t)
+		// The limit is stated in characters: 128 Cyrillic characters are 256
+		// bytes and must pass, while 129 of them must not.
+		cfg.Coordination.Identity = strings.Repeat("ж", 128)
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("128 multi-byte character identity rejected: %v", err)
+		}
+		cfg.Coordination.Identity = strings.Repeat("ж", 129)
+		err := cfg.Validate()
+		if err == nil {
+			t.Fatal("129 multi-byte character identity accepted")
+		}
+		if !strings.Contains(err.Error(), "at most 128 characters") || !strings.Contains(err.Error(), "got 129") {
+			t.Fatalf("error = %v, want the character count in runes", err)
 		}
 	})
 
