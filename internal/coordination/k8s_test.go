@@ -620,9 +620,10 @@ func TestK8sShutdownReleasesLease(t *testing.T) {
 
 // Run returns only after EVERY elector returned: with two targets the
 // cancellation releases both Leases, so when Run returns both holders are
-// empty and the replica holds nothing (FR-H5).
+// empty and the replica holds nothing (FR-H5). The test lives in its own
+// namespace, like every self-contained scenario here.
 func TestK8sRunReturnsAfterEveryElector(t *testing.T) {
-	const ns = "amrelay-test"
+	const ns = "amrelay-two"
 	cs := fake.NewSimpleClientset()
 	rec := &hookRecorder{}
 	c, err := New(Options{
@@ -707,7 +708,7 @@ func TestK8sLossReleasesLease(t *testing.T) {
 // channel probe never runs (no ServerVersion call), no elector starts (no
 // Lease object), and no hook fires.
 func TestK8sCancelledContextSkipsChannel(t *testing.T) {
-	const ns = "amrelay-test"
+	const ns = "amrelay-cancelled"
 	cs := fake.NewSimpleClientset()
 	rec := &hookRecorder{}
 	var gate atomic.Bool
