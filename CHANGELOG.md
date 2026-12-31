@@ -125,10 +125,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CreateSilence`, `DeleteSilence`, `UpstreamError` carrying Alertmanager's
   own error text (500 characters at most, control characters stripped),
   `ValidSilenceID` before an id enters a URL, and `Forward` for the facade.
-  A single request to an HA cluster fails over to the next URL only after a
-  connect-phase error (a failed dial, a TLS handshake failure) or, for GET,
-  after any error; a write that reached a server is never replayed, so one
-  request never creates two silences
+  A single request to an HA cluster fails over to the next URL by the
+  connection, not by the error type: a GET is retried after any failure, a
+  write (POST or DELETE) only when the transport never handed a connection
+  to the request, which means not a single byte of it was written. Once a
+  connection was handed over a write is never replayed, so one request
+  never creates two silences. An outright TLS handshake failure (an
+  untrusted certificate) still fails a write over; a TLS 1.3 server alert
+  that arrives only after the handshake (for example a required client
+  certificate) does not, because the request was already written on that
+  connection
 - Silence API in `fork` mode, Prometheus-style envelope: `GET /api/v1/targets`,
   `GET /api/v1/targets/{target}/alerts`, `GET /api/v1/silences?target={target}`
   (`active`, `silenced`, `expired`, `sort` and `filter` pass through),
@@ -145,9 +151,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/api/v2/status` are forwarded with the method, the raw query string and
   the body, using the target's configured credentials; every other path
   under `/am/` answers 404 with Alertmanager's error shape and a wrong
-  method answers 405 with `Allow`; at most 32 forwards run at once, beyond
-  that the facade answers 503. In `classic` mode the facade and the Silence
-  API do not exist and answer 404
+  method answers 405 with `Allow`. The facade and the Silence API share one
+  limit of 32 concurrent upstream calls; an over-limit request answers 503
+  (for the Silence API with the `errorType` `unavailable`, counted as a
+  failed operation and without an audit record). In `classic` mode the
+  facade and the Silence API do not exist and answer 404
 - Audit record for every silence create and delete through the API and the
   facade, marked `audit=true`: target, silence id, matchers, author, comment,
   source (`api` or `facade`), subject, remote host and result (`created`,
