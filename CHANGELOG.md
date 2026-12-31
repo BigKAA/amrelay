@@ -192,19 +192,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   precomputed `resourceNames`; it carries the `amrelay.target` label with
   the target name (a label, because client-go's `LeaseLock` propagates
   labels from the lock metadata and drops annotations). Timings derive from
-  `coordination.lease_duration` (D, default 30 s): the owner renews every
-  D/3, loses the target when renewals fail for 2D/3, and takes the target
-  back itself once the Lease is free again. A graceful stop releases the
-  Leases (the poller stops first, so all guarded work is complete); a crash
-  hands the target to another replica within `lease_duration`. While a
-  replica does not own a target it keeps serving the silence API and the
-  facade. In `k8s` mode readiness waits for the Kubernetes API to answer
-  and the mode refuses to start outside a cluster. Requires the
+  `coordination.lease_duration` (D, default 30 s, a whole number of
+  seconds): the owner renews every D/3, loses the target when renewals fail
+  for 2D/3, and takes the target back itself once the Lease is free again.
+  A graceful stop releases the Leases (the poller stops first, so all
+  guarded work is complete); a crash hands the target to another replica
+  within `lease_duration` plus up to one jittered retry period (up to
+  1.2 x `lease_duration` / 3). While a replica does not own a target it
+  keeps serving the silence API and the facade. In `k8s` mode readiness
+  waits for the Kubernetes API to answer and stays ready afterwards, even
+  when the API becomes unreachable later - readiness gates the startup,
+  and a later API outage is what the loss detection and the alerting rules
+  are for; outside a cluster the mode refuses to start. Requires the
   `k8s.io/client-go` dependency (v0.35.12, the newest release compatible
   with Go 1.25) and `leases` `get`/`create`/`update` permissions in the
   Lease namespace; the README shows the Role snippet. client-go logs
   through klog: the coordinator bridges klog into the structured log
-  (severity-mapped records with `component=klog`)
+  (severity-mapped records with `component=klog`; the first record of a
+  message logs at its mapped klog level and repeats of the same message
+  within one minute drop to debug with a `repeats` count, so a persistent
+  failure cannot flood the log)
 - Metric `amrelay_lease_active{target}`: 1 while this replica owns the
   target, 0 otherwise. Alerting on a multi-replica deployment: the owner
   sees the target down is `amrelay_lease_active{target} == 1 and

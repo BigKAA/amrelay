@@ -36,17 +36,18 @@ Metric `amrelay_lease_active{target}` is 1 on the owning replica and 0 everywher
 ```yaml
 coordination:
   type: k8s
-  # lease_duration: 30s          # D: renewal every D/3, loss after 2D/3
+  # lease_duration: 30s          # D: renewal every D/3, loss after 2D/3 (whole seconds)
   # namespace: amrelay            # default: the pod's service account namespace
   # identity: amrelay-0           # default: the OS hostname (the pod name)
 ```
 
 - One Lease per target, named `amrelay-<sha256(target)[:16 hex]>` (`billing` -> `amrelay-0c95c7ece1ce1a97`, `network` -> `amrelay-3009be769fb8f956`, `payments` -> `amrelay-df384ae97c77ad30`). The name is deterministic, so RBAC can be scoped with precomputed `resourceNames`. The Lease carries the `amrelay.target` label with the target name (`kubectl get leases -l amrelay.target=billing`); it is a label rather than an annotation because client-go's `LeaseLock` propagates labels from the lock metadata, not annotations.
-- The replica owns the target while it renews the Lease. With `coordination.lease_duration` = D (default 30 s): renewals every D/3 (10 s), the target is lost when renewals fail for 2D/3 (20 s), and `coordination.identity` is the Lease holder identity. It MUST be unique per replica (the default pod name is).
-- After a graceful stop the Leases are released at once, so another replica takes the targets over immediately; after a crash the takeover takes up to `lease_duration`. A replica that loses a target stops polling it and clears its state without `resolved` events - the new owner's reconciliation closes what resolved during the handover. A replica that does not own a target still serves the whole silence API and the Alertmanager facade, exactly like in `static` mode.
-- Readiness (`/readyz`) answers 200 in `k8s` mode only after the Kubernetes API answered; outside a cluster the mode refuses to start with exit code 1.
+- The replica owns the target while it renews the Lease. With `coordination.lease_duration` = D (default 30 s, a whole number of seconds - client-go writes the same number of seconds into the Lease object): renewals every D/3 (10 s), the target is lost when renewals fail for 2D/3 (20 s), and `coordination.identity` is the Lease holder identity. It MUST be unique per replica (the default pod name is).
+- After a graceful stop the Leases are released at once, so another replica takes the targets over immediately; after a crash the takeover takes `lease_duration` plus up to one jittered retry period (up to 1.2 x `lease_duration` / 3), because the contender notices the expired Lease on its next acquire attempt. A replica that loses a target stops polling it and clears its state without `resolved` events - the new owner's reconciliation closes what resolved during the handover. A replica that does not own a target still serves the whole silence API and the Alertmanager facade, exactly like in `static` mode.
+- Readiness (`/readyz`) answers 200 in `k8s` mode only after the Kubernetes API answered, and it stays 200 afterwards even when the API becomes unreachable later: readiness gates the startup, while a later API outage is what the loss detection and the alerting rules are for. Outside a cluster the mode refuses to start with exit code 1.
 - Shutdown: the poller stops first (its work is what the ownership guards), then the coordinator releases the Leases in parallel with the dispatcher drain - a release can take up to the renew deadline when the API server hangs, so it does not eat the drain budget.
-- API server load: every replica issues about `targets x 3` requests per `lease_duration` (one probe on startup, then per-target renewals with occasional conflict retries).
+- API server load: every replica issues about `targets x 3` requests per `lease_duration` (one probe on startup, then per-target renewals with occasional conflict retries). A replica that does not own a target also issues about three GET requests per target per `lease_duration` - the contender's acquire attempts against the held Lease.
+- client-go logs through klog; the coordinator bridges those records into the structured log with `component=klog`. The first record of a message appears at its klog level (E as error, W as warning, the rest as debug), and repeats of the same message within one minute drop to debug with a `repeats` count, so a persistent failure such as lost RBAC cannot flood the log.
 
 The Lease work needs RBAC in the Lease namespace. `create` cannot be scoped with `resourceNames` (the name is not known at authorization time), so it gets its own rule; `get` and `update` are scoped to the deterministic names:
 
