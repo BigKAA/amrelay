@@ -19,6 +19,9 @@ amrelay {{ .Chart.AppVersion }} has been deployed as {{ include "amrelay.fullnam
   RBAC: no Lease Role rendered (rbac.leaseCoordination={{ .Values.rbac.leaseCoordination }})
 {{- end }}
 
+Upgrades: pass the same values file again (helm upgrade ... -f values.yaml);
+--set alone resets every value you do not repeat, including image.tag.
+
 Reach the WEB UI and telemetry (metrics, probes, status):
 
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "amrelay.fullname" . }} 8081:8081

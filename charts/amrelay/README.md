@@ -58,6 +58,20 @@ nothing renders: switch to `on` and list `rbac.leaseTargetNames`. Enabling
 the rules with no known target names is a chart error. `rbac.create: false`
 disables the Role and the RoleBinding entirely.
 
+The Lease objects belong to the application, not to the chart: they survive
+`helm uninstall` with their last holder and are reused by the next
+installation (a replica takes a Lease with its own identity back at once,
+another replica takes it over after `lease_duration`). Delete them manually
+when the release is gone for good.
+
+## Upgrading
+
+Pass the same values file on every `helm upgrade`: a value that is not
+repeated falls back to its default, so `helm upgrade --set replicaCount=3`
+without `-f values.yaml` also resets `image.tag` to the chart's `appVersion`
+and the pods end up in `ImagePullBackOff` when that tag does not exist.
+Combine them: `helm upgrade --install ... -f values.yaml --set replicaCount=3`.
+
 ## Values
 
 | Key | Default | Description |
