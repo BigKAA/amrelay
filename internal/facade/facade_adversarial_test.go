@@ -605,12 +605,13 @@ func TestFacadeHungUpstreamBoundedByTimeout(t *testing.T) {
 
 // TestFacadeSlowBodyReadDeadline pins that a client which sends the headers
 // of a forwarded POST and then stalls is answered 400 within the body read
-// deadline instead of holding the handler goroutine forever.
+// deadline instead of holding the handler goroutine forever. The deadline
+// comes from Options.BodyReadTimeout; the short value goes through the
+// options, there is no package-level knob left.
 func TestFacadeSlowBodyReadDeadline(t *testing.T) {
-	hs := newHarness(t)
-	orig := bodyReadDeadline
-	bodyReadDeadline = func() time.Time { return time.Now().Add(150 * time.Millisecond) }
-	t.Cleanup(func() { bodyReadDeadline = orig })
+	hs := newHarnessWithFacadeOptions(t, func(o *Options) {
+		o.BodyReadTimeout = 150 * time.Millisecond
+	})
 
 	host := hs.url[len("http://"):]
 	conn, err := net.Dial("tcp", host)

@@ -107,12 +107,13 @@ func TestSilenceCreateMatchersCarryNoIsEqual(t *testing.T) {
 
 // TestSilenceCreateSlowBodyReadDeadline pins that a client which sends the
 // headers of a create request and then stalls is answered 400 within the
-// body read deadline instead of holding the handler goroutine forever.
+// body read deadline instead of holding the handler goroutine forever. The
+// deadline comes from Options.BodyReadTimeout; the short value goes through
+// the options, there is no package-level knob left.
 func TestSilenceCreateSlowBodyReadDeadline(t *testing.T) {
-	hs := newHarnessWithTargets(t, nil)
-	orig := bodyReadDeadline
-	bodyReadDeadline = func() time.Time { return time.Now().Add(150 * time.Millisecond) }
-	t.Cleanup(func() { bodyReadDeadline = orig })
+	hs := newHarnessWithOptions(t, nil, func(o *Options) {
+		o.BodyReadTimeout = 150 * time.Millisecond
+	})
 
 	mux := http.NewServeMux()
 	hs.h.Register(mux)

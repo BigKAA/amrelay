@@ -33,6 +33,7 @@ package facade
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -82,6 +83,13 @@ const (
 // "unknown" instead.
 var targetNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?$`)
 
+// defaultBodyReadTimeout bounds the time the body of a forwarded POST may
+// take to arrive when Options.BodyReadTimeout is left zero. The API server
+// sets no ReadTimeout by design, so without this bound a client that sends
+// the headers and then stalls would hold the handler goroutine forever on
+// the body read.
+const defaultBodyReadTimeout = 30 * time.Second
+
 // Options configures the facade handler.
 type Options struct {
 	// Poller hands out the per-target Alertmanager clients. Required.
@@ -95,17 +103,20 @@ type Options struct {
 	// means unlimited, which keeps small tests unbounded; the wiring passes
 	// one instance shared with the silence API (limit.New(32)).
 	Limiter *limit.Limiter
+	// BodyReadTimeout bounds the time the body of a forwarded POST may take
+	// to arrive. Zero means the 30 s default; a negative value is rejected
+	// by New.
+	BodyReadTimeout time.Duration
 }
 
 // Handler serves the Alertmanager facade. Mount the routes before the API
 // server starts.
 type Handler struct {
-	poller  *poller.Poller
-	logger  *slog.Logger
-	metrics *facadeMetrics // nil when the registry is nil
-	// limiter is the bounded semaphore of concurrent upstream calls; nil
-	// means unlimited.
-	limiter *limit.Limiter
+	poller          *poller.Poller
+	logger          *slog.Logger
+	metrics         *facadeMetrics // nil when the registry is nil
+	limiter         *limit.Limiter // nil means unlimited
+	bodyReadTimeout time.Duration
 }
 
 // Registrar is the route registration surface the handler needs; *server.API
@@ -115,10 +126,18 @@ type Registrar interface {
 }
 
 // New builds the handler and registers its metrics. An error names the
-// registration problem (for example two handlers built on one registry).
+// registration problem (for example two handlers built on one registry, or
+// a negative body read timeout).
 func New(opts Options) (*Handler, error) {
+	if opts.BodyReadTimeout < 0 {
+		return nil, fmt.Errorf("facade: body read timeout must not be negative, got %s", opts.BodyReadTimeout)
+	}
 	if opts.Poller == nil {
 		return nil, errors.New("facade: poller is required")
+	}
+	bodyReadTimeout := opts.BodyReadTimeout
+	if bodyReadTimeout == 0 {
+		bodyReadTimeout = defaultBodyReadTimeout
 	}
 	logger := opts.Logger
 	if logger == nil {
@@ -129,10 +148,11 @@ func New(opts Options) (*Handler, error) {
 		return nil, err
 	}
 	return &Handler{
-		poller:  opts.Poller,
-		logger:  logger,
-		metrics: metrics,
-		limiter: opts.Limiter,
+		poller:          opts.Poller,
+		logger:          logger,
+		metrics:         metrics,
+		limiter:         opts.Limiter,
+		bodyReadTimeout: bodyReadTimeout,
 	}, nil
 }
 

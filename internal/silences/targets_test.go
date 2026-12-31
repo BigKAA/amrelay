@@ -250,3 +250,15 @@ func TestTargetAlertsUnknownTargetAndMethod(t *testing.T) {
 		t.Errorf("errorType = %v, want %q", body["errorType"], errTypeMethodNotAllowed)
 	}
 }
+
+// TestSilenceHandlerNewRejectsBadOptions pins the option validation of the
+// silence API constructor: a negative body read timeout is rejected by
+// name, and the poller stays required.
+func TestSilenceHandlerNewRejectsBadOptions(t *testing.T) {
+	if _, err := New(Options{BodyReadTimeout: -time.Second}); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+		t.Errorf("negative body read timeout error = %v, want a rejection naming it", err)
+	}
+	if _, err := New(Options{}); err == nil || !strings.Contains(err.Error(), "poller is required") {
+		t.Errorf("nil poller error = %v, want the poller requirement", err)
+	}
+}

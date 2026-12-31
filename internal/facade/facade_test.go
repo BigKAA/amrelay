@@ -113,6 +113,12 @@ type harness struct {
 // newHarness builds a fork-mode poller with one target "billing" against a
 // fresh stub, plus any extra targets, and mounts the facade on a server.
 func newHarness(t *testing.T, extra ...config.Target) *harness {
+	return newHarnessWithFacadeOptions(t, nil, extra...)
+}
+
+// newHarnessWithFacadeOptions is newHarness with facade Options tweaks
+// applied before the handler is built (test knobs: the body read timeout).
+func newHarnessWithFacadeOptions(t *testing.T, apply func(*Options), extra ...config.Target) *harness {
 	t.Helper()
 	am := newAMStub(t, nil)
 	target := config.Target{
@@ -131,7 +137,11 @@ func newHarness(t *testing.T, extra ...config.Target) *harness {
 	if err != nil {
 		t.Fatalf("poller.New: %v", err)
 	}
-	h, err := New(Options{Poller: p, Registry: reg, Logger: testLogger(), Limiter: limit.New(limit.MaxConcurrentForwards)})
+	opts := Options{Poller: p, Registry: reg, Logger: testLogger(), Limiter: limit.New(limit.MaxConcurrentForwards)}
+	if apply != nil {
+		apply(&opts)
+	}
+	h, err := New(opts)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -487,5 +497,17 @@ func TestFacadeCallerHeadersNeverForwarded(t *testing.T) {
 		if got := sent[0].header.Get(name); got != "" {
 			t.Errorf("the caller's %s header reached Alertmanager: %q", name, got)
 		}
+	}
+}
+
+// TestFacadeNewRejectsBadOptions pins the option validation of the facade
+// constructor: a negative body read timeout is rejected by name, and the
+// poller stays required.
+func TestFacadeNewRejectsBadOptions(t *testing.T) {
+	if _, err := New(Options{BodyReadTimeout: -time.Second}); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+		t.Errorf("negative body read timeout error = %v, want a rejection naming it", err)
+	}
+	if _, err := New(Options{}); err == nil || !strings.Contains(err.Error(), "poller is required") {
+		t.Errorf("nil poller error = %v, want the poller requirement", err)
 	}
 }

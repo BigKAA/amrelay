@@ -22,6 +22,7 @@ package silences
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -55,6 +56,13 @@ const (
 	targetStateUnknown = "unknown"
 )
 
+// defaultBodyReadTimeout bounds the time the create request body may take
+// to arrive when Options.BodyReadTimeout is left zero. The API server sets
+// no ReadTimeout by design, so without this bound a client that sends the
+// headers and then stalls would hold the handler goroutine forever on the
+// body read.
+const defaultBodyReadTimeout = 30 * time.Second
+
 // Options configures the silence API handler.
 type Options struct {
 	// Poller is the source of the target states, the alert snapshots and
@@ -68,6 +76,10 @@ type Options struct {
 	// means unlimited, which keeps small tests unbounded; the wiring passes
 	// one instance shared with the Alertmanager facade (limit.New(32)).
 	Limiter *limit.Limiter
+	// BodyReadTimeout bounds the time the create request body may take to
+	// arrive. Zero means the 30 s default; a negative value is rejected
+	// by New.
+	BodyReadTimeout time.Duration
 	// Now is the clock used for silence startsAt and duration endsAt; nil
 	// means time.Now. For tests.
 	Now func() time.Time
@@ -76,11 +88,12 @@ type Options struct {
 // Handler serves the silence management API. Register the routes before the
 // API server starts.
 type Handler struct {
-	poller  *poller.Poller
-	logger  *slog.Logger
-	limiter *limit.Limiter // nil means unlimited
-	now     func() time.Time
-	metrics *opMetrics // nil when the registry is nil
+	poller          *poller.Poller
+	logger          *slog.Logger
+	limiter         *limit.Limiter // nil means unlimited
+	bodyReadTimeout time.Duration
+	now             func() time.Time
+	metrics         *opMetrics // nil when the registry is nil
 }
 
 // Registrar is the route registration surface the handler needs. The Handle
@@ -93,10 +106,17 @@ type Registrar interface {
 // New builds the handler and registers its metrics. The four operation
 // series of every target are pre-created at 0, so dashboards see a target
 // that never failed. An error names the registration problem (for example
-// two handlers built on one registry).
+// two handlers built on one registry, or a negative body read timeout).
 func New(opts Options) (*Handler, error) {
+	if opts.BodyReadTimeout < 0 {
+		return nil, fmt.Errorf("silences: body read timeout must not be negative, got %s", opts.BodyReadTimeout)
+	}
 	if opts.Poller == nil {
 		return nil, errors.New("silences: poller is required")
+	}
+	bodyReadTimeout := opts.BodyReadTimeout
+	if bodyReadTimeout == 0 {
+		bodyReadTimeout = defaultBodyReadTimeout
 	}
 	logger := opts.Logger
 	if logger == nil {
@@ -117,11 +137,12 @@ func New(opts Options) (*Handler, error) {
 	}
 
 	return &Handler{
-		poller:  opts.Poller,
-		logger:  logger,
-		limiter: opts.Limiter,
-		now:     now,
-		metrics: metrics,
+		poller:          opts.Poller,
+		logger:          logger,
+		limiter:         opts.Limiter,
+		bodyReadTimeout: bodyReadTimeout,
+		now:             now,
+		metrics:         metrics,
 	}, nil
 }
 
