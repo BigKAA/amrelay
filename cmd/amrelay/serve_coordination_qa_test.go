@@ -146,6 +146,59 @@ telemetry:
 	}
 }
 
+// coordination.type: k8s outside a Kubernetes cluster cannot build the
+// in-cluster client: serve exits with code 1 through the generic
+// cannot-start path and the log names the coordinator and the client
+// problem (FR-H2 startup contract).
+func TestQAServeK8sOutsideClusterFails(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+	ports := reservePorts(t, 2)
+	telemetryPort, apiPort := ports[0], ports[1]
+	path := writeTempConfig(t, `
+mode: classic
+keep:
+  url: https://keep.example.com
+  api_key: `+qaServeAPIKey+`
+coordination:
+  type: k8s
+  namespace: amrelay-test
+  identity: qa-k8s-replica
+targets:
+  - name: billing
+    urls: ["https://am.example:9093"]
+api:
+  listen: "127.0.0.1:`+strconv.Itoa(apiPort)+`"
+telemetry:
+  listen: "127.0.0.1:`+strconv.Itoa(telemetryPort)+`"
+`)
+
+	// runServe logs through slog on stdout (the failStart error record);
+	// capture the stream so the assertion can check that the failure names
+	// the coordinator.
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	os.Stdout = w
+	code := runServe(context.Background(), make(chan os.Signal, 1), []string{"--config", path}, io.Discard, io.Discard)
+	os.Stdout = oldStdout
+	_ = w.Close()
+	logOutput, _ := io.ReadAll(r)
+	_ = r.Close()
+
+	if code != 1 {
+		t.Fatalf("serve exit code = %d, want 1 for k8s coordination outside a cluster", code)
+	}
+	if !strings.Contains(string(logOutput), "cannot start coordinator") {
+		t.Errorf("serve log does not name the coordinator:\n%s", logOutput)
+	}
+	if !strings.Contains(string(logOutput), "kubernetes client") {
+		t.Errorf("serve log does not name the kubernetes client problem:\n%s", logOutput)
+	}
+}
+
 func TestQACheckConfigPrintsCoordinationIdentity(t *testing.T) {
 	// With an identity set, the effective configuration prints it.
 	path := writeTempConfig(t, `

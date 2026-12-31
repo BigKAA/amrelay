@@ -355,7 +355,9 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	// The coordinator decides which targets this replica owns (FR-H). Its
 	// hooks hand every grant and every loss straight to the poller, whose
 	// callbacks return at once and never block (the poller contract). The
-	// Connected hook completes the readiness gate.
+	// Connected hook completes the readiness gate; in k8s mode the factory
+	// resolves the namespace and the in-cluster client, and a failure to do
+	// so (for example outside a cluster) exits through failStart.
 	coordinator, err := coordination.New(coordination.Options{
 		Config: cfg,
 		Hooks: coordination.Hooks{
@@ -426,7 +428,12 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 			owned++
 		}
 	}
-	logger.Info("coordination started", "type", cfg.Coordination.Type, "owned", owned, "targets", len(cfg.Targets))
+	logger.Info("coordination started",
+		"type", cfg.Coordination.Type,
+		"owned", owned,
+		"targets", len(cfg.Targets),
+		"identity", cfg.Coordination.Identity,
+		"lease_duration", cfg.Coordination.LeaseDuration.Duration.String())
 
 	pollCtx, cancelPoll := context.WithCancel(ctx)
 	defer cancelPoll()
@@ -472,9 +479,12 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		// its work is exactly what the ownership guards - everything it does
 		// for a target must be finished before the coordinator releases
 		// anything (in k8s mode the Lease, FR-H5), or the target's new owner
-		// would start while this replica is still acting on it. Its
-		// requests are bound to pollCtx, so a hanging Alertmanager cannot
-		// delay the stop; the wait is bounded by the shutdown budget anyway.
+		// would start while this replica is still acting on it. client-go
+		// documents the same rule for ReleaseOnCancel: all code guarded by
+		// the Lease must have completed before the context is cancelled.
+		// The poller's requests are bound to pollCtx, so a hanging
+		// Alertmanager cannot delay the stop; the wait is bounded by the
+		// shutdown budget anyway.
 		cancelPoll()
 		select {
 		case <-pollDone:
