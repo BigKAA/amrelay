@@ -94,12 +94,14 @@ func (h *Handler) forwardCreate(w http.ResponseWriter, r *http.Request, target s
 	status, upstream, failure := h.forwardAndCopy(w, r, client, http.MethodPost, silencesUpstreamPath, body, contentType)
 
 	entry := audit.Entry{
-		Source:    audit.SourceFacade,
-		Event:     audit.EventCreated,
-		Target:    target,
-		Matchers:  info.Matchers,
-		CreatedBy: info.CreatedBy,
-		Comment:   info.Comment,
+		Source:   audit.SourceFacade,
+		Event:    audit.EventCreated,
+		Target:   target,
+		Matchers: info.Matchers,
+		// The audit fields are bounded: the body may carry up to 1 MiB of
+		// text and must not bloat the record - of a failed create too.
+		CreatedBy: audit.CallerText(info.CreatedBy),
+		Comment:   audit.CallerText(info.Comment),
 		Subject:   requestSubject(r),
 		Remote:    r.RemoteAddr,
 	}
@@ -139,8 +141,9 @@ func (h *Handler) forwardDelete(w http.ResponseWriter, r *http.Request, target s
 	}
 	if silence != nil {
 		entry.Matchers = silence.Matchers
-		entry.CreatedBy = silence.CreatedBy
-		entry.Comment = silence.Comment
+		// Same bound as the create path, so both records keep one shape.
+		entry.CreatedBy = audit.CallerText(silence.CreatedBy)
+		entry.Comment = audit.CallerText(silence.Comment)
 	}
 	switch {
 	case failure != "":

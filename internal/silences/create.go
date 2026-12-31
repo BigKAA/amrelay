@@ -138,12 +138,14 @@ func (h *Handler) createSilence(w http.ResponseWriter, r *http.Request) {
 
 	subject, _ := auth.Subject(r.Context())
 	entry := audit.Entry{
-		Source:    audit.SourceAPI,
-		Event:     audit.EventCreated,
-		Target:    req.Target,
-		Matchers:  matchers,
-		CreatedBy: req.CreatedBy,
-		Comment:   req.Comment,
+		Source:   audit.SourceAPI,
+		Event:    audit.EventCreated,
+		Target:   req.Target,
+		Matchers: matchers,
+		// The audit fields are bounded: the texts arrive in a body of up to
+		// 64 KiB and must not bloat the record - of a failed create too.
+		CreatedBy: audit.CallerText(req.CreatedBy),
+		Comment:   audit.CallerText(req.Comment),
 		Subject:   subject,
 		Remote:    r.RemoteAddr,
 	}
@@ -180,6 +182,11 @@ func (h *Handler) createSilence(w http.ResponseWriter, r *http.Request) {
 	writeSuccess(w, createResult{ID: silenceID, Target: req.Target, EndsAt: endsAt})
 }
 
+// maxDurationEchoRunes caps the echoed duration of an invalid-duration
+// error: the echo is caller input that reaches the API answer body and the
+// logs, so it stays control-free and bounded.
+const maxDurationEchoRunes = 100
+
 // resolveTerm validates the term fields and renders the silence end: a
 // duration is added to now, an endsAt is taken as it comes (it must lie
 // strictly in the future). Exactly one of the two must be set.
@@ -192,7 +199,11 @@ func resolveTerm(req createRequest, now time.Time) (time.Time, error) {
 	if durationSet {
 		duration, err := time.ParseDuration(req.Duration)
 		if err != nil {
-			return time.Time{}, fmt.Errorf("invalid duration %q: %w", req.Duration, err)
+			// The echo is bounded and control-free: it is caller input that
+			// reaches the bad_data answer body and the logs. ParseDuration's
+			// own error repeats the full input, so it is not wrapped in.
+			return time.Time{}, fmt.Errorf("invalid duration %q",
+				alertmanager.CleanText(req.Duration, maxDurationEchoRunes))
 		}
 		if duration <= 0 {
 			return time.Time{}, fmt.Errorf("duration must be positive, got %s", duration)

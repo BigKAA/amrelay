@@ -5,6 +5,7 @@ package facade
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -12,9 +13,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/BigKAA/amrelay/internal/audit"
 	"github.com/BigKAA/amrelay/internal/auth"
 	"github.com/BigKAA/amrelay/internal/config"
 	"github.com/BigKAA/amrelay/internal/poller"
@@ -310,5 +313,27 @@ func TestFacadeCreateSubjectFromContext(t *testing.T) {
 	record := decodeLastAudit(t, logs.String())
 	if record["subject"] != "keep-token" {
 		t.Errorf("subject = %v, want keep-token from the auth context", record["subject"])
+	}
+}
+
+// TestFacadeCreateBoundsAuditFields pins the audit bound on the facade: a
+// forwarded body may carry up to 1 MiB, and a 10,000-rune author still
+// reaches the record capped at 500 runes.
+func TestFacadeCreateBoundsAuditFields(t *testing.T) {
+	hs := newAuditHarness(t)
+	hs.am.setScript(func(*http.Request, []byte) (int, string) {
+		return http.StatusOK, `{"silenceID":"sil-facade-bounded"}`
+	})
+
+	body := fmt.Sprintf(`{"matchers":[{"name":"alertname","value":"DiskFull"}],"createdBy":%q,"comment":"c"}`,
+		strings.Repeat("u", 10_000))
+	code, _, _ := call(t, hs.url, http.MethodPost, "/am/billing/api/v2/silences", body, nil)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	record := decodeLastAudit(t, hs.logs.String())
+	createdBy, _ := record["created_by"].(string)
+	if runes := utf8.RuneCountInString(createdBy); runes != audit.MaxCallerFieldRunes {
+		t.Errorf("facade audit created_by = %d runes, want %d", runes, audit.MaxCallerFieldRunes)
 	}
 }

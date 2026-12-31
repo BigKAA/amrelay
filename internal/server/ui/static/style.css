@@ -1,0 +1,261 @@
+/*
+ * amrelay WEB UI styles. System fonts only, no web fonts, no images; the
+ * color scheme follows prefers-color-scheme (light and dark). The badge
+ * colors follow the Prometheus targets page: up is green, down is red,
+ * unknown is grey.
+ */
+
+:root {
+  --bg: #ffffff;
+  --bg-header: #f8f9fa;
+  --bg-header-sticky: #f0f1f3;
+  --fg: #1c1e21;
+  --fg-muted: #57606a;
+  --border: #d0d7de;
+  --accent: #0969da;
+  --ok: #1a7f37;
+  --ok-bg: #dafbe1;
+  --bad: #cf222e;
+  --bad-bg: #ffebe9;
+  --warn: #9a6700;
+  --warn-bg: #fff8c5;
+  --grey: #57606a;
+  --grey-bg: #eaeef2;
+  --banner-bg: #ffebe9;
+  --banner-border: #cf222e;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --bg-header: #161b22;
+    --bg-header-sticky: #161b22;
+    --fg: #e6edf3;
+    --fg-muted: #8b949e;
+    --border: #30363d;
+    --accent: #4493f8;
+    --ok: #3fb950;
+    --ok-bg: #123326;
+    --bad: #f85149;
+    --bad-bg: #3d1417;
+    --warn: #d29922;
+    --warn-bg: #3a2d0c;
+    --grey: #8b949e;
+    --grey-bg: #21262d;
+    --banner-bg: #3d1417;
+    --banner-border: #f85149;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--fg);
+  background: var(--bg);
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+/* Page header (FR-W4): product, version, navigation, common facts. */
+.page-header {
+  padding: 12px 16px;
+  background: var(--bg-header);
+  border-bottom: 1px solid var(--border);
+}
+
+.header-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.product {
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.page-nav {
+  margin: 6px 0;
+  display: flex;
+  gap: 14px;
+}
+
+.page-nav a.active {
+  font-weight: 600;
+}
+
+.header-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+}
+
+.header-updated {
+  margin-top: 4px;
+}
+
+.muted {
+  color: var(--fg-muted);
+}
+
+.small {
+  font-size: 12px;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+
+/* Error banner: shown when a refresh fails; the last data stays on screen. */
+.banner {
+  margin: 10px 16px;
+  padding: 8px 12px;
+  border: 1px solid var(--banner-border);
+  border-radius: 4px;
+  background: var(--banner-bg);
+  color: var(--bad);
+  overflow-wrap: anywhere;
+}
+
+.banner.hidden,
+.hidden {
+  display: none;
+}
+
+main {
+  padding: 12px 16px;
+}
+
+.hint {
+  margin: 0 0 10px;
+  color: var(--fg-muted);
+}
+
+/* The targets table scrolls horizontally in a narrow window; its header
+ * stays visible while scrolling vertically. */
+.table-wrap {
+  overflow-x: auto;
+}
+
+table {
+  border-collapse: collapse;
+  min-width: 100%;
+}
+
+th,
+td {
+  border: 1px solid var(--border);
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+td.cell-error,
+td.cell-endpoints {
+  white-space: normal;
+  min-width: 180px;
+  max-width: 480px;
+  overflow-wrap: anywhere;
+}
+
+thead th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-header-sticky);
+  font-weight: 600;
+}
+
+tbody tr:hover {
+  background: var(--bg-header);
+}
+
+.count {
+  text-align: right;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+
+.config-yaml {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-header);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+/* Badges, in the style of the Prometheus targets page. The badge never
+ * wraps: inside the endpoints cell (white-space: normal, a long URL next to
+ * it) a wrapping badge collapsed to one letter per line. */
+.badge {
+  display: inline-block;
+  white-space: nowrap;
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.badge-up,
+.badge-ok,
+.badge-owned {
+  color: var(--ok);
+  background: var(--ok-bg);
+  border-color: var(--ok);
+}
+
+.badge-down,
+.badge-error {
+  color: var(--bad);
+  background: var(--bad-bg);
+  border-color: var(--bad);
+}
+
+.badge-skipped {
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-color: var(--warn);
+}
+
+.badge-unknown,
+.badge-unowned,
+.badge-pending {
+  color: var(--grey);
+  background: var(--grey-bg);
+  border-color: var(--grey);
+}
+
+.endpoint {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.endpoint-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.endpoint-error {
+  color: var(--bad);
+  margin: 2px 0 4px;
+}

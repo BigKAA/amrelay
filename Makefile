@@ -18,6 +18,10 @@
 # --- Variables ---
 IMAGE        ?= cr.cloud.yandex.net/crpklna5l8v5m7c0ipst/amrelay
 VERSION      ?= dev
+# Build stamps passed into the image: the short commit of the working tree
+# and the UTC build time. "unknown" keeps a git-less checkout honest.
+COMMIT       ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+BUILD_DATE   ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)
 GO_VERSION   ?= 1.25
 LINT_VERSION ?= v2.8.0
 
@@ -166,13 +170,20 @@ docker:
 	docker buildx build --builder $(BUILDER) \
 		--platform linux/amd64,linux/arm64 \
 		--provenance=false \
+		--build-arg VERSION=$(VERSION) \
+		--build-arg COMMIT=$(COMMIT) \
+		--build-arg BUILD_DATE=$(BUILD_DATE) \
 		-t $(IMAGE):$(VERSION) \
 		$(if $(PUSH),--push,--output type=oci,dest=$(DIST_DIR)/amrelay-$(VERSION)-multiarch.tar) \
 		.
 
 ## docker-load: build a single-platform image for the local host architecture and load it into Docker
 docker-load:
-	docker buildx build --load -t $(IMAGE):$(VERSION) .
+	docker buildx build --load \
+		--build-arg VERSION=$(VERSION) \
+		--build-arg COMMIT=$(COMMIT) \
+		--build-arg BUILD_DATE=$(BUILD_DATE) \
+		-t $(IMAGE):$(VERSION) .
 
 ## pull: download all required Docker images
 pull:

@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/BigKAA/amrelay/internal/status"
 )
 
 const (
@@ -42,14 +44,31 @@ type TelemetryOptions struct {
 	CertFile string       // optional TLS certificate
 	KeyFile  string       // optional TLS key
 	Logger   *slog.Logger // receives server errors; nil uses slog.Default()
+	// Collector is the status collector whose gauges the server exposes on
+	// /metrics (FR-O1) and whose snapshots the status endpoints serve
+	// (FR-O4). nil keeps the constructor dependency-free: the probes and
+	// the Go and process metrics work without it, and the status endpoints
+	// answer with empty data.
+	Collector *status.Collector
+	// ConfigYAML is the effective configuration rendered once at startup
+	// with every secret replaced by <redacted>; /api/v1/status/config
+	// serves it as data.yaml.
+	ConfigYAML string
 }
 
 // Telemetry is the independent telemetry HTTP server: /healthz, /readyz and
-// /metrics on its own listener, mux and http.Server.
+// /metrics on its own listener, mux and http.Server. Later phases mount
+// additional surfaces (the status endpoints, the WEB UI) through Handle
+// before Start.
 type Telemetry struct {
 	server   *http.Server
 	listener net.Listener
 	registry *prometheus.Registry
+	mux      *http.ServeMux
+	// registrationClosed forbids route registration once the server started
+	// or shut down: mutating a ServeMux while it serves is unsafe. The same
+	// guard as the API server's.
+	registrationClosed atomic.Bool
 }
 
 // NewTelemetry creates the telemetry server and binds its listener. Start
@@ -72,18 +91,43 @@ func NewTelemetry(opts TelemetryOptions) (*Telemetry, error) {
 	mux.HandleFunc("GET /healthz", handleHealthz)
 	mux.HandleFunc("GET /readyz", handleReadyz(opts.Ready))
 	mux.Handle("GET /metrics", registryMetricsHandler(registry))
+	if opts.Collector != nil {
+		// The status gauges (FR-O1) read the collector's snapshot at scrape
+		// time; a nil collector keeps the constructor dependency-free.
+		registry.MustRegister(newStatusCollector(opts.Collector))
+	}
+	registerStatusRoutes(mux, opts)
 
 	return &Telemetry{
 		server:   newHTTPServer(mux, opts.Logger),
 		listener: ln,
 		registry: registry,
+		mux:      mux,
 	}, nil
 }
 
 // Start serves requests in a background goroutine. It never returns an
 // error: the listener is already bound by NewTelemetry.
 func (t *Telemetry) Start() {
+	t.registrationClosed.Store(true)
 	go func() { _ = t.server.Serve(t.listener) }() //nolint:gosec // ReadHeaderTimeout is set on the server
+}
+
+// Handle registers a route handler on the telemetry mux under the same
+// before-Start rule as API.Handle: mutating a ServeMux while it serves is
+// unsafe, so Handle panics once the server started or shut down. The WEB UI
+// mounts its pages through it before Start.
+func (t *Telemetry) Handle(pattern string, h http.Handler) {
+	t.requireOpen("Handle")
+	t.mux.Handle(pattern, h)
+}
+
+// requireOpen panics when route registration is closed. The message names
+// the rule: routes belong before Start.
+func (t *Telemetry) requireOpen(method string) {
+	if t.registrationClosed.Load() {
+		panic("amrelay: Telemetry." + method + " after Start: routes must be registered before Start, mutating a serving mux is unsafe")
+	}
 }
 
 // Addr returns the bound listener address.
@@ -93,8 +137,12 @@ func (t *Telemetry) Addr() net.Addr { return t.listener.Addr() }
 // collectors on it.
 func (t *Telemetry) Registry() *prometheus.Registry { return t.registry }
 
-// Shutdown gracefully stops the telemetry server.
-func (t *Telemetry) Shutdown(ctx context.Context) error { return t.server.Shutdown(ctx) }
+// Shutdown gracefully stops the telemetry server. Route registration stays
+// closed afterwards: a stopped server must not gain new routes either.
+func (t *Telemetry) Shutdown(ctx context.Context) error {
+	t.registrationClosed.Store(true)
+	return t.server.Shutdown(ctx)
+}
 
 // APIOptions configures the main API server.
 type APIOptions struct {

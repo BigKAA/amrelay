@@ -6,6 +6,7 @@ package silences
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,8 +14,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/BigKAA/amrelay/internal/alertmanager"
+	"github.com/BigKAA/amrelay/internal/audit"
 	"github.com/BigKAA/amrelay/internal/auth"
 	"github.com/BigKAA/amrelay/internal/labels"
 )
@@ -470,5 +473,77 @@ func TestSilenceCreateAuditAndMetric(t *testing.T) {
 	// A create never touches the other silence endpoints.
 	if sent := hs.am.requests(http.MethodDelete, "/api/v2/silence/sil-42"); len(sent) != 0 {
 		t.Errorf("create produced %d DELETE requests, want 0", len(sent))
+	}
+}
+
+// TestSilenceCreateBoundsAuditFields pins the audit field bound: an author
+// and a comment of 10,000 runes reach the record capped at 500, so a
+// request body cannot bloat every audit line - of a failed create too. The
+// silence itself keeps the full texts: only the record is bounded.
+func TestSilenceCreateBoundsAuditFields(t *testing.T) {
+	hs := newHarnessWithTargets(t, nil)
+	hs.start(t)
+	hs.waitState(t, "billing", targetStateActive)
+	handler := hs.handlerWithLogs(t)
+	hs.am.setScript(func(*http.Request, []byte) (int, string) {
+		return http.StatusOK, `{"silenceID":"sil-bounded"}`
+	})
+
+	body := fmt.Sprintf(`{"target":"billing","createdBy":%q,"comment":%q,"duration":"1h",`+
+		`"matchers":[{"name":"team","value":"ops"}]}`, strings.Repeat("a", 10_000), strings.Repeat("c", 10_000))
+	if code := callHandlerWithSubject(t, handler, body, "qa-user"); code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+
+	// The silence for Alertmanager carries the full comment.
+	sent := hs.am.requests(http.MethodPost, "/api/v2/silences")
+	if len(sent) != 1 || !strings.Contains(sent[0].body, strings.Repeat("c", 10_000)) {
+		t.Fatalf("the silence built for Alertmanager lost the full comment")
+	}
+
+	record := decodeLastRecord(t, hs.logs.String())
+	for _, field := range []string{"created_by", "comment"} {
+		text, _ := record[field].(string)
+		if runes := utf8.RuneCountInString(text); runes != audit.MaxCallerFieldRunes {
+			t.Errorf("audit %q = %d runes, want %d", field, runes, audit.MaxCallerFieldRunes)
+		}
+	}
+
+	// A failed create audits the same bounded fields.
+	hs.am.setScript(func(*http.Request, []byte) (int, string) {
+		return http.StatusInternalServerError, `{"error":"boom"}`
+	})
+	if code := callHandlerWithSubject(t, handler, body, "qa-user"); code != http.StatusBadGateway {
+		t.Fatalf("failed create status = %d, want 502", code)
+	}
+	record = decodeLastRecord(t, hs.logs.String())
+	comment, _ := record["comment"].(string)
+	if runes := utf8.RuneCountInString(comment); runes != audit.MaxCallerFieldRunes {
+		t.Errorf("failed create audit comment = %d runes, want %d", runes, audit.MaxCallerFieldRunes)
+	}
+}
+
+// TestSilenceCreateBoundsDurationEcho pins the bounded echo of an invalid
+// duration: the value is caller input that reaches the bad_data answer body
+// and the logs, so it arrives capped and control-free.
+func TestSilenceCreateBoundsDurationEcho(t *testing.T) {
+	hs := newHarnessWithTargets(t, nil)
+	longDuration := strings.Repeat("9", maxDurationEchoRunes+100)
+	body := fmt.Sprintf(`{"target":"billing","createdBy":"ops","comment":"c","duration":%q,`+
+		`"matchers":[{"name":"team","value":"ops"}]}`, longDuration)
+	code, _, resp := getJSON(t, hs.h, http.MethodPost, "/api/v1/silences", body)
+	if code != http.StatusBadRequest || resp["errorType"] != errTypeBadData {
+		t.Fatalf("invalid duration = (%d, %v), want 400 %q", code, resp["errorType"], errTypeBadData)
+	}
+	text, _ := resp["error"].(string)
+	if strings.Contains(text, strings.Repeat("9", maxDurationEchoRunes+1)) {
+		t.Errorf("the invalid duration echo is not capped: %q", text)
+	}
+	if !strings.Contains(text, strings.Repeat("9", maxDurationEchoRunes)) {
+		t.Errorf("the invalid duration echo lost the capped value: %q", text)
+	}
+	// A rejected request never reaches Alertmanager.
+	if sent := hs.am.requests(http.MethodPost, "/api/v2/silences"); len(sent) != 0 {
+		t.Errorf("the rejected request reached Alertmanager %d times, want 0", len(sent))
 	}
 }

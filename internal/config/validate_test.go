@@ -697,3 +697,53 @@ func TestValidationMessagesDoNotLeakURLCredentials(t *testing.T) {
 		t.Fatalf("validation error does not show the masked URL:\n%v", err)
 	}
 }
+
+// The wrong-shape credential URL - no scheme, so the username parses as one
+// - fails the http(s) check, and url.Parse reports no userinfo for it: the
+// echoed value must still be masked, because the validation error is
+// printed to stderr before the redacting logger exists.
+func TestValidateMasksWrongShapeCredentialURLs(t *testing.T) {
+	t.Run("keep url", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.Keep.URL = "admin:keep-url-secret@keep.example.com"
+		msg := validateProblem(t, cfg)
+		if strings.Contains(msg, "keep-url-secret") {
+			t.Fatalf("keep url problem leaks the password:\n%s", msg)
+		}
+		if !strings.Contains(msg, `got "admin:<redacted>"`) {
+			t.Errorf("keep url problem carries no masked url:\n%s", msg)
+		}
+	})
+
+	t.Run("target url", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.Targets[0].URLs = []string{"ops:target-url-secret@am.example:9093"}
+		msg := validateProblem(t, cfg)
+		if strings.Contains(msg, "target-url-secret") {
+			t.Fatalf("target url problem leaks the password:\n%s", msg)
+		}
+		if !strings.Contains(msg, `got "ops:<redacted>"`) {
+			t.Errorf("target url problem carries no masked url:\n%s", msg)
+		}
+	})
+
+	t.Run("clean invalid url stays visible", func(t *testing.T) {
+		// The mask must not hide a plain typo the operator needs to see.
+		cfg := validConfig(t)
+		cfg.Targets[0].URLs = []string{"ftp://am.example:9093"}
+		msg := validateProblem(t, cfg)
+		if !strings.Contains(msg, `got "ftp://am.example:9093"`) {
+			t.Errorf("clean invalid url was masked away:\n%s", msg)
+		}
+	})
+}
+
+// validateProblem validates cfg, requires an error and returns its text.
+func validateProblem(t *testing.T, cfg *Config) string {
+	t.Helper()
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("invalid config accepted")
+	}
+	return err.Error()
+}

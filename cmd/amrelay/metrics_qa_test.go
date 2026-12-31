@@ -114,6 +114,11 @@ telemetry:
 		"amrelay_events_dropped_total":         true,
 		"amrelay_queue_depth":                  true,
 		"amrelay_lease_active":                 true,
+		// The status gauges of the observability phase (FR-O1): build,
+		// uptime and the per-target active alerts.
+		"amrelay_alerts_active":  true,
+		"amrelay_uptime_seconds": true,
+		"amrelay_build_info":     true,
 	}
 	for _, line := range strings.Split(body, "\n") {
 		if !strings.HasPrefix(line, "amrelay_") {

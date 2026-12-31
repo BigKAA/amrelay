@@ -92,6 +92,38 @@ roleRef:
 
 The two HA alerting rules above apply to `k8s` unchanged.
 
+## Configuration
+
+Configuration comes from a YAML file (`--config`, default `config.yaml`), `AMRELAY_*` environment variables and command-line flags, in that order of increasing precedence. Secret values support the `_FILE` pattern (`keep.api_key_file`, `password_file`, `bearer_token_file` and friends), so they can be mounted as files. Use secrets of at least 8 characters: the log redaction of shorter values also hits unrelated log values. Never put secrets into URL query parameters of the target and Keep URLs: URLs are shown as configured on the unauthenticated telemetry server and also surface in poll error texts, so keep secrets in `password`, `bearer_token` or custom headers, which the server redacts. amrelay sets no limit on the number of concurrent connections per server: slow clients are bounded only by the header read timeout and the body read deadline. When `api.auth.type` is `none`, keep both listeners behind a load balancer or a NetworkPolicy that limits connections.
+
+## Observability
+
+### Status endpoints
+
+The telemetry server (default `:8081`) serves four Prometheus API style endpoints next to `/metrics`, `/healthz` and `/readyz`. All four answer the `{"status":"success","data":...}` envelope; they read in-memory snapshots and answer even while a target's poll hangs.
+
+- `GET /api/v1/status/config` - the effective configuration as YAML with every secret replaced by `<redacted>` (`*_file` paths stay visible);
+- `GET /api/v1/status/targets` - per target, in configuration order: the URL list with the `up`/`down`/`unknown` state of each, the time and duration of the last poll, the last poll error, consecutive failures, the ownership flag, the firing and suppressed alert counts, the sent/failed/dropped event counters, the queue depth, the last send time and error, and the last reconciliation result;
+- `GET /api/v1/status/runtimeinfo` - start time, relay mode, coordination (type, identity, namespace, readiness) and the Keep connection state;
+- `GET /api/v1/status/buildinfo` - version, commit, build date, Go version.
+
+The telemetry server is unauthenticated by design: it serves metrics, probes and status data only, and must not be published through an Ingress or any other public entry point. `telemetry.ui_enabled: false` switches off only the WEB UI pages; the status endpoints and the metrics stay.
+
+### WEB UI
+
+The telemetry server serves a small read-only WEB UI in the style of the Prometheus and VictoriaMetrics `/targets` and `/config` pages:
+
+- `/` - the Alertmanager connections: per target every URL with its `up`/`down`/`unknown` state, the time and duration of the last poll, the last error, the ownership flag, the firing and suppressed alert counts, the sent/failed/dropped event counters, the queue depth, the last send time and the last reconciliation result. There is no alert list - the alert views live on the API server.
+- `/config` - the effective configuration as YAML; the server redacts every secret, and `*_file` paths stay visible.
+- The page header carries the common facts: relay mode, version, uptime, the Keep address with its connection state and the coordination description.
+
+The pages refresh themselves every `telemetry.refresh_interval` (default 5 s) while the tab is visible; a refresh missed in a hidden tab happens at once when it becomes visible again, and a failed refresh shows a banner while the last data stays on screen.
+
+HTML, CSS and JavaScript are embedded in the binary - no CDN, no frontend build step - so the UI works in an isolated network. The UI is strictly read-only and carries no authentication: the telemetry server is unauthenticated by design, so keep it off the public internet and do not publish it through an Ingress. Two settings control it:
+
+- `telemetry.ui_enabled` (default `true`) - `false` switches the pages off; the status endpoints and the metrics stay;
+- `telemetry.refresh_interval` (default `5s`) - the auto-refresh period of the pages.
+
 ## Status
 
 In development, no release yet.

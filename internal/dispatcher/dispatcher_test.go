@@ -1376,3 +1376,37 @@ func TestDroppedAndShutdownMetricsExposed(t *testing.T) {
 		t.Errorf("queue depth sample = %v (found %v), want 0 after the drain", v, ok)
 	}
 }
+
+// TestLazyCounterFamiliesHiddenUntilFirstEvent pins the exposition contract
+// the end-to-end QA stand observed on a fresh container: a dispatcher that
+// has not yet delivered, failed or dropped anything emits no exposition
+// output for amrelay_events_failed_total and amrelay_events_dropped_total.
+// Their series are created on first use (the reason x target label space is
+// wide and mostly idle), so dashboards must treat both families as possibly
+// absent, not as zero - only amrelay_queue_depth is pre-created at 0.
+func TestLazyCounterFamiliesHiddenUntilFirstEvent(t *testing.T) {
+	t.Parallel()
+	reg := prometheus.NewRegistry()
+	cfg := testConfig("http://keep.example:8080", 10, "billing")
+	newDispatcher(t, Options{
+		Config:   cfg,
+		Registry: reg,
+		NewSender: func(_ config.Target) (Sender, error) {
+			return &funcSender{}, nil
+		},
+	})
+
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	for _, mf := range families {
+		switch mf.GetName() {
+		case MetricEventsFailedTotal, MetricEventsDroppedTotal:
+			t.Errorf("%s is exposed before the first event, want no output until a series is created", mf.GetName())
+		}
+	}
+	if v, ok := sampleValue(t, reg, MetricQueueDepth, map[string]string{"target": "billing"}); !ok || v != 0 {
+		t.Errorf("queue depth sample = %v (found %v), want the pre-created 0 series", v, ok)
+	}
+}

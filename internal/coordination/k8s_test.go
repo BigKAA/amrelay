@@ -181,6 +181,32 @@ func TestK8sLeaseShape(t *testing.T) {
 	stop()
 }
 
+// Describe feeds the status endpoints (FR-O4): the k8s coordinator reports
+// its type, identity and resolved Lease namespace.
+func TestK8sCoordinatorDescribe(t *testing.T) {
+	const ns = "amrelay-test"
+	c, err := New(Options{
+		Config:    k8sTestConfig(ns, 2*time.Second, "billing"),
+		Client:    fake.NewSimpleClientset(),
+		Identity:  "replica-desc",
+		Namespace: ns,
+		Logger:    discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	info := c.Describe()
+	if info.Type != TypeK8s {
+		t.Errorf("Type = %q, want %q", info.Type, TypeK8s)
+	}
+	if info.Identity != "replica-desc" {
+		t.Errorf("Identity = %q, want the option identity", info.Identity)
+	}
+	if info.Namespace != ns {
+		t.Errorf("Namespace = %q, want %q", info.Namespace, ns)
+	}
+}
+
 // A free Lease is acquired at once: the Acquired hook fires, the ownership
 // flag and the gauge turn on, and Ready turned true with the channel.
 func TestK8sFreeLeaseAcquired(t *testing.T) {

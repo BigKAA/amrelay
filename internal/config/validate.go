@@ -56,7 +56,11 @@ func (c *Config) problems() []string {
 		p = append(p, fmt.Sprintf("mode must be one of %s, got %q", joinOr(modes), c.Mode))
 	}
 	if !validHTTPURL(c.Keep.URL) {
-		p = append(p, fmt.Sprintf("keep.url must be a non-empty http(s) URL, got %q", c.Keep.URL))
+		// The URL is echoed through the mask helper: a URL without a scheme
+		// but with credentials (admin:secret@host) fails this check, and a
+		// raw %q would print the password to stderr before the redacting
+		// logger exists.
+		p = append(p, fmt.Sprintf("keep.url must be a non-empty http(s) URL, got %q", maskURL(c.Keep.URL)))
 	} else if urlHasCredentials(c.Keep.URL) {
 		p = append(p, fmt.Sprintf("keep.url: %s", credentialsInURLProblem))
 	}
@@ -268,17 +272,22 @@ func (c *Config) targetProblems() []string {
 		urlSeen := map[string]bool{}
 		for _, raw := range t.URLs {
 			if !validHTTPURL(raw) {
-				p = append(p, fmt.Sprintf("%s: url must be a valid http(s) URL, got %q", label, raw))
+				// Echo through the mask helper: a credential-bearing URL
+				// without an http(s) scheme fails here, and the message goes
+				// to stderr before the redacting logger exists.
+				p = append(p, fmt.Sprintf("%s: url must be a valid http(s) URL, got %q", label, maskURL(raw)))
 				continue
 			}
 			if urlHasCredentials(raw) {
 				// Mask the password: the message goes to stderr and later to
 				// status output, so it must not carry the credential.
-				p = append(p, fmt.Sprintf("%s: url %q: %s", label, redactURLCredentials(raw), credentialsInURLProblem))
+				p = append(p, fmt.Sprintf("%s: url %q: %s", label, maskURL(raw), credentialsInURLProblem))
 				continue
 			}
 			if urlSeen[raw] {
-				p = append(p, fmt.Sprintf("%s: url %q is duplicated within the target", label, raw))
+				// Masked as well, so the message stays safe on its own and
+				// does not depend on the checks above.
+				p = append(p, fmt.Sprintf("%s: url %q is duplicated within the target", label, maskURL(raw)))
 			}
 			urlSeen[raw] = true
 		}
@@ -390,6 +399,23 @@ func validHTTPURL(s string) bool {
 func urlHasCredentials(s string) bool {
 	u, err := url.Parse(s)
 	return err == nil && u.User != nil
+}
+
+// maskURL renders a URL safe for a validation message. A URL with parsed
+// userinfo keeps its masked password (redactURLCredentials). A URL without
+// the "//" authority section keeps only its scheme: url.Parse stores
+// everything after the colon as opaque and never reports userinfo there, so
+// an "admin:secret@host" typo - the common wrong way to write a credential
+// URL - would otherwise pass through with the password in the clear, and
+// any text after the colon could carry credentials.
+func maskURL(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.User != nil {
+		return redactURLCredentials(raw)
+	}
+	if i := strings.Index(raw, ":"); i >= 0 && !strings.HasPrefix(raw[i+1:], "//") {
+		return raw[:i+1] + RedactedMarker
+	}
+	return raw
 }
 
 // fileReadable reports whether the path exists and can be opened for reading.

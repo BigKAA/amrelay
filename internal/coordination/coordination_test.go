@@ -232,6 +232,27 @@ func TestNoneOwnsAllTargets(t *testing.T) {
 	}
 }
 
+// Describe feeds the status endpoints (FR-O4): the fixed coordinator reports
+// its type and identity with an empty namespace.
+func TestFixedCoordinatorDescribe(t *testing.T) {
+	cfg := testConfig(TypeStatic, 1, 3, "alpha")
+	cfg.Coordination.Identity = "replica-b"
+	c, err := New(Options{Config: cfg})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	info := c.Describe()
+	if info.Type != TypeStatic {
+		t.Errorf("Type = %q, want %q", info.Type, TypeStatic)
+	}
+	if info.Identity != "replica-b" {
+		t.Errorf("Identity = %q, want the configured identity", info.Identity)
+	}
+	if info.Namespace != "" {
+		t.Errorf("Namespace = %q, want empty for static", info.Namespace)
+	}
+}
+
 func TestUnknownTargetIsNeverOwned(t *testing.T) {
 	for _, coordType := range []string{TypeNone, TypeStatic} {
 		t.Run(coordType, func(t *testing.T) {

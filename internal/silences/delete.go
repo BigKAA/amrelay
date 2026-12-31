@@ -70,8 +70,9 @@ func (h *Handler) deleteSilence(w http.ResponseWriter, r *http.Request) {
 	if silence != nil {
 		entry.SilenceID = silence.ID
 		entry.Matchers = silence.Matchers
-		entry.CreatedBy = silence.CreatedBy
-		entry.Comment = silence.Comment
+		// Same bound as the create path, so both records keep one shape.
+		entry.CreatedBy = audit.CallerText(silence.CreatedBy)
+		entry.Comment = audit.CallerText(silence.Comment)
 	} else {
 		// The prefetch failed or found nothing: the id is all the record has.
 		entry.SilenceID = id

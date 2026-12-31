@@ -247,6 +247,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   what the ownership guards, so it must finish before anything is
   released), then the coordinator is cancelled in parallel with the
   dispatcher drain
+- A status collector that merges the published snapshots of the poller,
+  the dispatcher, the reconciler and the coordinator into one view on
+  demand: the telemetry server reads it without waiting on any worker
+  goroutine, so probes, metrics and status endpoints answer even while a
+  target's poll hangs (the components bind late through an atomic
+  pointer; before the binding the view reports zero targets and the Keep
+  connection in state `unknown`)
+- Metrics `amrelay_build_info{version,commit,build_date,goversion}` = 1,
+  `amrelay_uptime_seconds` and `amrelay_alerts_active{target,
+  status=firing|suppressed}` (the counts of the last successful poll, 0
+  for a target this replica does not own)
+- Four Prometheus API style status endpoints on the telemetry server
+  (`telemetry.ui_enabled` switches only the WEB UI off, these stay):
+  `GET /api/v1/status/config` - the effective configuration as YAML with
+  every secret replaced by `<redacted>` and every `*_file` path visible;
+  `GET /api/v1/status/targets` - per target in configuration order: the
+  URL list with the `up`/`down`/`unknown` state of each, the time and
+  duration of the last poll, the last poll error, consecutive failures,
+  the ownership flag, firing and suppressed alert counts, the sent,
+  failed and dropped event counters, the queue depth, the last send time
+  and error, and the last reconciliation result (`enabled: false` with
+  the reason when the step never ran); `GET /api/v1/status/runtimeinfo` -
+  start time, relay mode, coordination (type, identity, namespace,
+  readiness) and the Keep connection state (`unknown` before any send,
+  `error` when any target's last delivery attempt failed, `ok`
+  otherwise); `GET /api/v1/status/buildinfo` - version, commit, build
+  date, Go version. All four answer the
+  `{"status":"success","data":...}` envelope; HEAD answers like GET with
+  the GET headers and no body, in the Prometheus API style; an unknown
+  path under the prefix answers 404 `not_found` regardless of the method,
+  and a wrong method on a real endpoint answers 405 `method_not_allowed`
+  with `Allow: GET`. The telemetry server stays
+  unauthenticated by design and must not be published through an Ingress
+- `amrelay version` prints the commit, the build date and the Go version
+  next to the version (unset stamps print `unknown`). The Dockerfile
+  takes `COMMIT` and `BUILD_DATE` build args; `make docker` and
+  `make docker-load` fill them from git and the UTC clock, and the CI
+  image build passes the short sha and the UTC build time
+- A built-in read-only WEB UI on the telemetry server, in the style of
+  the Prometheus and VictoriaMetrics `/targets` and `/config` pages:
+  `/` shows the Alertmanager connections - per target every URL with its
+  `up`/`down`/`unknown` state, the time and duration of the last poll,
+  the last error, the ownership flag, the firing and suppressed alert
+  counts, the sent/failed/dropped event counters, the queue depth, the
+  last send time and the last reconciliation result (no alert list);
+  `/config` shows the effective configuration with every secret redacted
+  by the server and the `*_file` paths visible. The page header carries
+  the mode, the version, the uptime, the Keep address with its
+  connection state and the coordination description. The pages refresh
+  themselves every `telemetry.refresh_interval` (default 5 s) while the
+  tab is visible. HTML, CSS and JavaScript are embedded in the binary
+  (`go:embed`, no CDN, no frontend build step), so the UI works in an
+  isolated network. The UI is strictly read-only: write operations live
+  on the authenticated API server. Every response carries strict
+  security headers (`Content-Security-Policy` without `unsafe-inline`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`),
+  and the page script renders every dynamic value through `textContent`,
+  so upstream error texts can never run as markup.
+  `telemetry.ui_enabled` (default `true`) switches the pages off; the
+  status endpoints and the metrics stay
 
 ### Changed
 
@@ -297,3 +357,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (1 MiB for the facade, 64 KiB for the Silence API) and must arrive within
   30 s; audit and access logs never carry headers, secrets or the upstream
   query string
+- Configuration validation problems never echo a raw URL: every URL a
+  problem reports passes through the credential mask, including the
+  wrong-shape case `admin:secret@host` where `url.Parse` reports no
+  userinfo, so a password in a miswritten URL cannot reach stderr
+- yaml decode errors never quote the document value they failed on: the
+  scalar is replaced by `<redacted>` and every problem line is stripped of
+  control characters and capped at 200 runes, so a misplaced secret cannot
+  reach stderr before the redacting logger exists
+- Audit records bound the caller-supplied `createdBy` and `comment` texts
+  at 500 runes with control characters stripped (both through the Silence
+  API and the facade, on failed operations too), and the echoed duration of
+  an invalid-duration create answer is capped at 100 runes

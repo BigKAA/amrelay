@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="amrelay-refresh" content="{{.Refresh}}">
+  <title>amrelay - targets</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" href="data:,">
+</head>
+<body data-page="targets">
+  <header class="page-header">
+    <div class="header-title">
+      <span class="product">amrelay</span>
+      <span id="version" class="muted">{{.Version}}</span>
+    </div>
+    <nav class="page-nav">
+      <a href="/" class="active">Targets</a>
+      <a href="/config">Config</a>
+    </nav>
+    <div id="header-facts" class="header-facts muted"></div>
+    <div id="updated" class="header-updated muted"></div>
+  </header>
+  <div id="error-banner" class="banner hidden" role="alert"></div>
+  <main>
+    <div class="table-wrap">
+      <table id="targets-table">
+        <thead>
+          <tr>
+            <th>Target</th>
+            <th>Endpoints</th>
+            <th>Last poll</th>
+            <th>Last error</th>
+            <th>Firing</th>
+            <th>Silenced</th>
+            <th>Sent</th>
+            <th>Failed</th>
+            <th>Dropped</th>
+            <th>Queue</th>
+            <th>Last send</th>
+            <th>Reconcile</th>
+          </tr>
+        </thead>
+        <tbody id="targets-body"></tbody>
+      </table>
+      <p id="no-targets" class="muted hidden">No targets configured.</p>
+    </div>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>
