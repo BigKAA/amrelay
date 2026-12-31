@@ -113,6 +113,56 @@ func TestTelemetryUnknownPathIs404(t *testing.T) {
 	}
 }
 
+// TestTelemetryHandleBeforeStartServes pins the contract later phases rely
+// on: a route registered through Handle before Start answers, and the
+// telemetry server carries no Authenticate wrapper, so the handler itself
+// is what serves.
+func TestTelemetryHandleBeforeStartServes(t *testing.T) {
+	tel := newTelemetry(t, TelemetryOptions{Listen: "127.0.0.1:0", Ready: func() bool { return true }})
+	tel.Handle("GET /mounted", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	tel.Start()
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
+
+	if code, _ := get(t, plainClient(), "http://"+hostPort(tel.Addr())+"/mounted"); code != http.StatusOK {
+		t.Fatalf("telemetry /mounted = %d, want 200", code)
+	}
+}
+
+// TestTelemetryHandlePanicsAfterStart pins the guard: like the API server,
+// the telemetry server forbids route registration once it serves or after a
+// shutdown, because mutating a ServeMux while it serves is unsafe.
+func TestTelemetryHandlePanicsAfterStart(t *testing.T) {
+	tel := newTelemetry(t, TelemetryOptions{Listen: "127.0.0.1:0", Ready: func() bool { return true }})
+	tel.Start()
+	t.Cleanup(func() { _ = tel.Shutdown(context.Background()) })
+
+	assertPanicNamesRule := func(t *testing.T, call func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Error("Handle after Start did not panic")
+				return
+			}
+			msg, ok := r.(string)
+			if !ok {
+				t.Errorf("panic value %v is not a string", r)
+				return
+			}
+			if !strings.Contains(msg, "before Start") || !strings.Contains(msg, "Handle") {
+				t.Errorf("panic message %q does not name the before-Start rule and the method", msg)
+			}
+		}()
+		call()
+	}
+
+	assertPanicNamesRule(t, func() {
+		tel.Handle("GET /late", http.NotFoundHandler())
+	})
+}
+
 func TestAPIEmptyMuxIs404(t *testing.T) {
 	api := newAPI(t, APIOptions{Listen: "127.0.0.1:0"})
 	api.Start()
