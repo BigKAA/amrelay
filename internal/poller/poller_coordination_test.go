@@ -8,12 +8,14 @@
 package poller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +28,47 @@ import (
 	"github.com/BigKAA/amrelay/internal/labels"
 	"github.com/BigKAA/amrelay/internal/state"
 )
+
+// lockedBuffer is a thread-safe byte sink for JSON log capture.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// decodeFirstLogRecord parses the first JSON log record of the capture.
+func decodeFirstLogRecord(t *testing.T, logs string) map[string]any {
+	t.Helper()
+	line := strings.TrimSpace(logs)
+	if i := strings.IndexByte(line, '\n'); i >= 0 {
+		line = line[:i]
+	}
+	if line == "" {
+		t.Fatalf("no log records captured")
+	}
+	var record map[string]any
+	if err := json.Unmarshal([]byte(line), &record); err != nil {
+		t.Fatalf("log record %q is not JSON: %v", line, err)
+	}
+	return record
+}
 
 // coordinatedPoller builds a poller with Coordinated set and starts Run.
 func coordinatedPoller(t *testing.T, cfg *config.Config, mutate func(*Options)) (*Poller, *eventRecorder, *captureHandler, func()) {
@@ -489,5 +532,58 @@ func TestLookupAlertsConcurrentNonOwner(t *testing.T) {
 	case err := <-errs:
 		t.Fatalf("concurrent lookup failed: %v", err)
 	default:
+	}
+}
+
+func TestLookupConflictDemotedBelowConfiguredLevel(t *testing.T) {
+	// The lookup merger is fresh on every non-owner lookup, so a target with
+	// a conflicting configured label reports its "first" conflict on every
+	// call. The demoting handler must keep that record below the configured
+	// log level: at info nothing is rendered, at debug the record arrives as
+	// DEBUG - the owning goroutine already reports the conflict at Warn.
+	stub := newStubAM(t)
+	a := mkAlert("fp-a")
+	a.Labels["env"] = "staging"
+	stub.setAlerts(a)
+	target := testTarget("billing", time.Minute, stub.url())
+	target.Labels = map[string]string{"env": "prod"}
+	cfg := testConfig(state.ModeClassic, 2, target)
+
+	info := &lockedBuffer{}
+	pInfo, _, _, stopInfo := coordinatedPoller(t, cfg, func(o *Options) {
+		o.Logger = slog.New(slog.NewJSONHandler(info, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	})
+	defer stopInfo()
+
+	alerts, ok, err := pInfo.LookupAlerts(context.Background(), "billing")
+	if err != nil || !ok || len(alerts) != 1 {
+		t.Fatalf("lookup = %v, %v, %v; want one alert without error", alerts, ok, err)
+	}
+	if got := alerts[0].Labels["env"]; got != "prod" {
+		t.Fatalf("final env label = %q, want the configured prod", got)
+	}
+	if info.Len() != 0 {
+		t.Errorf("the lookup logged at the info level: %s", info.String())
+	}
+
+	debug := &lockedBuffer{}
+	pDebug, _, _, stopDebug := coordinatedPoller(t, cfg, func(o *Options) {
+		o.Logger = slog.New(slog.NewJSONHandler(debug, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	})
+	defer stopDebug()
+
+	_, ok, err = pDebug.LookupAlerts(context.Background(), "billing")
+	if err != nil || !ok {
+		t.Fatalf("debug lookup = %v, %v; want ok without error", ok, err)
+	}
+	record := decodeFirstLogRecord(t, debug.String())
+	if record["level"] != "DEBUG" {
+		t.Errorf("conflict record level = %v, want DEBUG", record["level"])
+	}
+	if record["msg"] != "configured label conflicts with the alertmanager label" {
+		t.Errorf("conflict record msg = %v, want the merger conflict message", record["msg"])
+	}
+	if record["target"] != "billing" {
+		t.Errorf("conflict record target = %v, want billing", record["target"])
 	}
 }

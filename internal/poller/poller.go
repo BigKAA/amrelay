@@ -322,14 +322,22 @@ func targetLabelMergers(t *config.Target, global map[string]string, logger *slog
 	return merger, lookup, nil
 }
 
-// demoteWarnHandler rewrites every Warn record into a Debug record. It wraps
-// the logger of the lookup merger only; the merger emits nothing but the
+// demoteWarnHandler rewrites every Warn record into a Debug record: Enabled
+// consults the Debug level for Warn records, so a logger running at info
+// filters the demoted conflicts out before they are rendered. It wraps the
+// logger of the lookup merger only; the merger emits nothing but the
 // conflict records, so the demotion cannot hide an unrelated warning.
 type demoteWarnHandler struct {
 	next slog.Handler
 }
 
 func (h demoteWarnHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	if level == slog.LevelWarn {
+		// The record is going to be demoted in Handle, so the level check
+		// must follow: a logger running at info would otherwise pass every
+		// Warn through Enabled and render the demoted conflicts after all.
+		return h.next.Enabled(ctx, slog.LevelDebug)
+	}
 	return h.next.Enabled(ctx, level)
 }
 
