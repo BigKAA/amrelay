@@ -140,8 +140,9 @@ func TestK8sLeaseNameRule(t *testing.T) {
 }
 
 // After an acquire the Lease exists with the deterministic name, the
-// namespace, the identity as its holder, the ceil(lease_duration) as its
-// duration in seconds and the target attached for humans.
+// namespace, the identity as its holder, the lease_duration in whole
+// seconds (client-go writes the same number the configuration carries) and
+// the target attached for humans.
 func TestK8sLeaseShape(t *testing.T) {
 	const ns = "amrelay-test"
 	cs := fake.NewSimpleClientset()
@@ -164,7 +165,7 @@ func TestK8sLeaseShape(t *testing.T) {
 		t.Errorf("holderIdentity = %q, want %q", holder, "replica-shape")
 	}
 	if got := lease.Spec.LeaseDurationSeconds; got == nil || *got != 2 {
-		t.Errorf("leaseDurationSeconds = %v, want 2 (ceil of the 2s lease_duration)", got)
+		t.Errorf("leaseDurationSeconds = %v, want 2 (the 2s lease_duration in whole seconds)", got)
 	}
 	if got := lease.Labels[targetLabelKey]; got != "billing" {
 		t.Errorf("label %s = %q, want the target name %q", targetLabelKey, got, "billing")
@@ -406,7 +407,7 @@ func TestK8sStoppedLeadingWithoutLeadership(t *testing.T) {
 	}
 
 	c, err := New(Options{
-		Config:   k8sTestConfig(ns, 600*time.Millisecond, "billing"),
+		Config:   k8sTestConfig(ns, time.Second, "billing"),
 		Hooks:    rec.hooks(),
 		Client:   cs,
 		Identity: "replica-standby",
@@ -856,5 +857,21 @@ func TestK8sRejectsBadLeaseDuration(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "lease_duration must be positive") {
 		t.Fatalf("New error = %v, want the lease_duration error", err)
+	}
+}
+
+// A fractional lease duration is rejected at construction for hand-built
+// configurations, mirroring the configuration validation: client-go
+// truncates the Lease duration to whole seconds, so a sub-second part would
+// be silently dropped and every timing derived from it would drift.
+func TestK8sRejectsFractionalLeaseDuration(t *testing.T) {
+	_, err := New(Options{
+		Config:   k8sTestConfig("ns", 1500*time.Millisecond, "billing"),
+		Client:   fake.NewSimpleClientset(),
+		Identity: "i",
+		Logger:   discardLogger(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "lease_duration must be a whole number of seconds, at least 1s, got 1.5s") {
+		t.Fatalf("New error = %v, want the whole-seconds error", err)
 	}
 }

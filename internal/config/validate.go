@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -167,6 +168,12 @@ func (c *Config) coordinationProblems() []string {
 	}
 	if !positive(coord.LeaseDuration) {
 		p = append(p, fmt.Sprintf("coordination.lease_duration must be positive, got %s", coord.LeaseDuration))
+	} else if coord.Type == "k8s" && coord.LeaseDuration.Duration%time.Second != 0 {
+		// client-go writes the Lease duration truncated to whole seconds
+		// and derives the elector timings from the value, so a sub-second
+		// part would be silently dropped and every timing would drift from
+		// what the operator configured.
+		p = append(p, fmt.Sprintf("coordination.lease_duration must be a whole number of seconds, at least 1s, got %s", coord.LeaseDuration))
 	}
 	if coord.Type == "static" {
 		if coord.ShardCount < 1 {

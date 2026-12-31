@@ -140,6 +140,14 @@ func newK8sCoordinator(opts Options, logger *slog.Logger, identity string) (Coor
 		return nil, fmt.Errorf("coordination: lease_duration must be positive for k8s coordination, got %s", cfg.Coordination.LeaseDuration.Duration)
 	}
 	leaseDur := cfg.Coordination.LeaseDuration.Duration
+	// client-go writes the Lease duration truncated to whole seconds and the
+	// elector timings derive from the value, so a sub-second part would be
+	// silently dropped; configuration validation enforces the same rule for
+	// loaded configurations (a whole-second duration is at least 1s, since
+	// positive is checked above).
+	if leaseDur%time.Second != 0 {
+		return nil, fmt.Errorf("coordination: lease_duration must be a whole number of seconds, at least 1s, got %s", leaseDur)
+	}
 	renewDur := leaseDur * 2 / 3
 	retryDur := leaseDur / 3
 

@@ -175,6 +175,53 @@ func TestValidateProblems(t *testing.T) {
 	}
 }
 
+// The k8s coordination derives every timing from lease_duration and
+// client-go writes the Lease duration truncated to whole seconds, so a
+// sub-second part would be silently dropped. Whole seconds are required;
+// the smallest valid whole-second duration above zero is 1s.
+func TestValidateLeaseDurationWholeSeconds(t *testing.T) {
+	k8sConfig := func(t *testing.T, d time.Duration) *Config {
+		t.Helper()
+		cfg := validConfig(t)
+		cfg.Coordination.Type = "k8s"
+		cfg.Coordination.LeaseDuration = Duration{Duration: d}
+		return cfg
+	}
+
+	t.Run("one and a half seconds is rejected", func(t *testing.T) {
+		err := k8sConfig(t, 1500*time.Millisecond).Validate()
+		const want = "coordination.lease_duration must be a whole number of seconds, at least 1s, got 1.5s"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Validate error = %v, want it to contain %q", err, want)
+		}
+	})
+
+	t.Run("sub-second is rejected", func(t *testing.T) {
+		err := k8sConfig(t, 600*time.Millisecond).Validate()
+		const want = "coordination.lease_duration must be a whole number of seconds, at least 1s, got 600ms"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Validate error = %v, want it to contain %q", err, want)
+		}
+	})
+
+	t.Run("a whole second passes", func(t *testing.T) {
+		if err := k8sConfig(t, time.Second).Validate(); err != nil {
+			t.Fatalf("1s lease_duration rejected: %v", err)
+		}
+	})
+
+	t.Run("the default 30s passes", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.Coordination.Type = "k8s"
+		if cfg.Coordination.LeaseDuration.Duration != 30*time.Second {
+			t.Fatalf("default lease_duration = %v, want 30s", cfg.Coordination.LeaseDuration)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("the default 30s lease_duration rejected: %v", err)
+		}
+	})
+}
+
 func TestValidateListsAllProblems(t *testing.T) {
 	cfg := validConfig(t)
 	cfg.Keep.APIKey = ""

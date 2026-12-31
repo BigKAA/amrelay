@@ -230,6 +230,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `coordination.lease_duration` must be a whole number of seconds, at least
+  1s, for the `k8s` coordination type: client-go writes the Lease duration
+  truncated to whole seconds and every elector timing derives from it, so a
+  sub-second part would be silently dropped. The default 30s is unaffected
 - `keep.provider_id` must be unique across targets while reconciliation is
   enabled: two targets on one provider would make each target's
   reconciliation resolve the alerts of the other
