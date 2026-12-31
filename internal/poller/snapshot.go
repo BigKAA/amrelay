@@ -32,7 +32,12 @@ type URLStatus struct {
 // Status is the state snapshot of one target, written by the target
 // goroutine after every poll and read by anyone without locks (FR-O5, FR-O3).
 type Status struct {
-	Target              string
+	Target string
+	// Owned reports whether this replica owns the target (FR-O5). False
+	// while the target waits for its coordinator grant or after a loss:
+	// the unowned snapshot carries unknown URLs, no poll time and zero
+	// counters.
+	Owned               bool
 	URLs                []URLStatus   // in configured order
 	Up                  bool          // at least one URL answered in the last poll
 	LastPoll            time.Time     // zero before the first poll

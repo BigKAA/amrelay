@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
+	"unicode/utf8"
 )
 
 // targetNamePattern constrains target names (Prometheus-job-like identifiers).
@@ -140,6 +142,11 @@ func (c *Config) reconcileProblems() []string {
 	return p
 }
 
+// maxCoordinationIdentityLength bounds coordination.identity: Kubernetes
+// truncates the Lease holderIdentity at this length, so a longer identity
+// would be silently shortened and could collide with another replica.
+const maxCoordinationIdentityLength = 128
+
 // coordinationProblems validates the coordination section.
 func (c *Config) coordinationProblems() []string {
 	var p []string
@@ -147,8 +154,26 @@ func (c *Config) coordinationProblems() []string {
 	if !oneOf(coord.Type, coordinationTypes) {
 		p = append(p, fmt.Sprintf("coordination.type must be one of %s, got %q", joinOr(coordinationTypes), coord.Type))
 	}
+	if coord.Identity != "" {
+		// The limit is stated in characters, not bytes: a multi-byte identity
+		// must not be rejected while a shorter-looking one slips through.
+		if runes := utf8.RuneCountInString(coord.Identity); runes > maxCoordinationIdentityLength {
+			p = append(p, fmt.Sprintf("coordination.identity must be at most %d characters, got %d", maxCoordinationIdentityLength, runes))
+		}
+		if strings.ContainsFunc(coord.Identity, isControlRune) {
+			// The identity is not echoed: control characters in it could
+			// smuggle log or metric label injections.
+			p = append(p, "coordination.identity must not contain control characters")
+		}
+	}
 	if !positive(coord.LeaseDuration) {
 		p = append(p, fmt.Sprintf("coordination.lease_duration must be positive, got %s", coord.LeaseDuration))
+	} else if coord.Type == "k8s" && coord.LeaseDuration.Duration%time.Second != 0 {
+		// client-go writes the Lease duration truncated to whole seconds
+		// and derives the elector timings from the value, so a sub-second
+		// part would be silently dropped and every timing would drift from
+		// what the operator configured.
+		p = append(p, fmt.Sprintf("coordination.lease_duration must be a whole number of seconds, at least 1s, got %s", coord.LeaseDuration))
 	}
 	if coord.Type == "static" {
 		if coord.ShardCount < 1 {
@@ -160,6 +185,11 @@ func (c *Config) coordinationProblems() []string {
 	}
 	return p
 }
+
+// isControlRune reports whether r is a control character (C0, C1 and DEL).
+// The C1 range (U+0080..U+009F) hides in multi-byte UTF-8 but controls
+// terminals and log parsers just like C0.
+func isControlRune(r rune) bool { return r < 0x20 || (r >= 0x7f && r <= 0x9f) }
 
 // serverProblems validates the api and telemetry server sections.
 func (c *Config) serverProblems() []string {

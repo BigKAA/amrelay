@@ -27,7 +27,8 @@ const (
 	// URLs of the target).
 	MetricPollDurationSeconds = "amrelay_poll_duration_seconds"
 	// MetricUp is 1 when at least one URL of the target answered in the
-	// last poll, otherwise 0; 0 before the first poll.
+	// last poll, otherwise 0; 0 before the first poll and while the target
+	// is not owned by this replica.
 	MetricUp = "amrelay_up"
 )
 

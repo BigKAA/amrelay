@@ -130,6 +130,13 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Coordination.LeaseDuration.Duration != 30*time.Second {
 		t.Errorf("coordination.lease_duration = %v, want 30s", cfg.Coordination.LeaseDuration.Duration)
 	}
+	host, _ := os.Hostname()
+	if cfg.Coordination.Identity != host {
+		t.Errorf("coordination.identity = %q, want the OS hostname %q", cfg.Coordination.Identity, host)
+	}
+	if cfg.Coordination.Identity == "" {
+		t.Error("coordination.identity is empty, want the hostname default")
+	}
 	if cfg.API.Listen != ":8080" {
 		t.Errorf("api.listen = %q, want :8080", cfg.API.Listen)
 	}
@@ -182,6 +189,7 @@ labels:
   environment: production
 coordination:
   type: static
+  identity: relay-1
   lease_duration: 20s
   namespace: amrelay
   shard_index: 1
@@ -299,6 +307,9 @@ targets:
 	if cfg.Coordination.Type != "static" || cfg.Coordination.Namespace != "amrelay" ||
 		cfg.Coordination.ShardIndex != 1 || cfg.Coordination.ShardCount != 4 {
 		t.Errorf("coordination = %+v", cfg.Coordination)
+	}
+	if cfg.Coordination.Identity != "relay-1" {
+		t.Errorf("coordination.identity = %q, want relay-1", cfg.Coordination.Identity)
 	}
 	if cfg.Coordination.LeaseDuration.Duration != 20*time.Second {
 		t.Errorf("coordination.lease_duration = %v, want 20s", cfg.Coordination.LeaseDuration.Duration)
@@ -539,6 +550,16 @@ func TestEnvVars(t *testing.T) {
 		{"coordination_type", "AMRELAY_COORDINATION_TYPE", "static", func(t *testing.T, c *Config) {
 			if c.Coordination.Type != "static" {
 				t.Errorf("coordination.type = %q, want static", c.Coordination.Type)
+			}
+		}},
+		{"coordination_identity", "AMRELAY_COORDINATION_IDENTITY", "replica-b", func(t *testing.T, c *Config) {
+			if c.Coordination.Identity != "replica-b" {
+				t.Errorf("coordination.identity = %q, want replica-b", c.Coordination.Identity)
+			}
+		}},
+		{"coordination_lease_duration", "AMRELAY_COORDINATION_LEASE_DURATION", "45s", func(t *testing.T, c *Config) {
+			if c.Coordination.LeaseDuration.Duration != 45*time.Second {
+				t.Errorf("coordination.lease_duration = %v, want 45s", c.Coordination.LeaseDuration.Duration)
 			}
 		}},
 		{"coordination_namespace", "AMRELAY_COORDINATION_NAMESPACE", "ns1", func(t *testing.T, c *Config) {

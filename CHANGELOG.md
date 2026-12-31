@@ -106,8 +106,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a warning at startup, and `keep.reconcile_enabled` switches the step
   off. A failed attempt (Keep unreachable, a 4xx or 5xx answer, a query over
   its 60 s budget) is retried after one minute
-- Metric `amrelay_reconcile_total{target,result}` with the results `ok`,
-  `skipped` and `error`
+- Metric `amrelay_reconcile_total{target,result}` counts the completed
+  attempts of enabled targets only: `ok` - the step ran, including an
+  attempt that found nothing to resolve (an empty Keep answer resolves
+  nothing and is not a skip), `skipped` - the FR-R2 guard stepped back
+  (Alertmanager reports alerts, Keep reports active alerts, and none of
+  them match the tracked fingerprints), `error` - the Keep query failed. A
+  target without `keep.provider_id` (or with reconciliation switched off)
+  never runs the step, produces no samples and reports `enabled: false`
+  with the reason in the reconciliation status instead
 - The Keep client reads the alerts of a provider: `POST /alerts/query` with
   a CEL filter, pages of 1000 in fingerprint order, a 64 MiB cap per answer
   and one 60 s budget for the whole paged query
@@ -167,9 +174,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Example Keep workflow `examples/keep/workflow-silence.yaml` with a README:
   a manual trigger that silences the source alert of a Keep alert through
   amrelay
+- Replica coordination of the poll targets (`coordination.type`, applies to
+  both relay modes): `none` - the replica runs alone and owns every target;
+  `static` - the targets are partitioned across a fixed number of replicas
+  by shard, a replica owns the target exactly when
+  `uint64(sha256(name)[0:8], big-endian) % shard_count == shard_index`, so
+  every target has exactly one owner while every replica is up and the rule
+  needs no communication (every replica computes the same partition from the
+  target names alone). The configuration section also carries `identity`
+  (the holder identity, default the OS hostname) and `lease_duration` (the
+  timing base of the `k8s` type, see below)
+- Ownership semantics of the poller: under the coordinator every target
+  starts not owned and waits. The ownership grant starts a session with a
+  full state reset and a first poll; a loss stops the polling, resets the
+  state and publishes the unowned snapshot, without `resolved` events (the
+  reconciliation of the new owner closes what resolved during the
+  handover). Reconciliation is triggered at the start of every ownership
+  session, so a moved target is reconciled at once
+- The `k8s` coordination type: one Kubernetes Lease per target through
+  client-go leader election. The Lease lives in `coordination.namespace`
+  (default: the namespace projected into the pod's service account) and is
+  named `amrelay-<sha256(target)[:16 hex]>` (`billing` ->
+  `amrelay-0c95c7ece1ce1a97`), deterministic so RBAC can be scoped with
+  precomputed `resourceNames`; it carries the `amrelay.target` label with
+  the target name (a label, because client-go's `LeaseLock` propagates
+  labels from the lock metadata and drops annotations). Timings derive from
+  `coordination.lease_duration` (D, default 30 s, a whole number of
+  seconds): the owner renews every D/3, loses the target when renewals fail
+  for 2D/3, and takes the target back itself once the Lease is free again.
+  Every request to the API server, the readiness probe included, is bounded
+  by one retry period (D/3; 333 ms at the 1 s minimum), so very small
+  `lease_duration` values need a fast API server; with the default 30 s
+  (10 s per request) the risk is nil. A graceful stop releases the Leases
+  (the poller stops first, so all guarded work is complete) and logs the
+  release as `target released` at Info, while a Lease lost to failed
+  renewals is `target lost` at Warn; a crash hands the target to another
+  replica within `lease_duration` plus up to 2.2 x `lease_duration` / 3 of
+  jittered retry delay (client-go's acquire loop sleeps between one and 2.2
+  retry periods). While a replica does not own a target it
+  keeps serving the silence API and the facade. In `k8s` mode readiness
+  waits for the Kubernetes API to answer and stays ready afterwards, even
+  when the API becomes unreachable later - readiness gates the startup,
+  and a later API outage is what the loss detection and the alerting rules
+  are for; outside a cluster the mode refuses to start. Requires the
+  `k8s.io/client-go` dependency (v0.35.12, the newest release compatible
+  with Go 1.25) and `leases` `get`/`create`/`update` permissions in the
+  Lease namespace; the README shows the Role snippet. client-go logs
+  through klog: the coordinator bridges klog into the structured log
+  (severity-mapped records with `component=klog`; the first record of a
+  message logs at its mapped klog level and repeats of the same message
+  within one minute drop to debug with a `repeats` count, so a persistent
+  failure cannot flood the log)
+- Metric `amrelay_lease_active{target}`: 1 while this replica owns the
+  target, 0 otherwise. Alerting on a multi-replica deployment: the owner
+  sees the target down is `amrelay_lease_active{target} == 1 and
+  amrelay_up{target} == 0`, and no replica owns the target at all is
+  `sum by (target) (amrelay_lease_active) == 0`
+- The `owned` flag in the target status and in every entry of `GET
+  /api/v1/targets`: a target this replica does not own answers the state
+  `unowned`. The alerts view and the fingerprint create on such a replica
+  fetch fresh from Alertmanager (an upstream call under the shared limiter)
+  instead of answering from an empty snapshot, so every replica of a
+  deployment can serve the silence API while exactly one of them polls; a
+  failed fetch answers 502 `upstream`
+- The Alertmanager facade forwards on every replica, writes included: a
+  silence write goes straight to Alertmanager and the owning replica picks
+  the change up on its next poll
+- Readiness (`/readyz`) answers 200 once the configuration is loaded,
+  telemetry is up and the coordination channel is established; on a stop
+  signal it answers 503 at once as before
+- Shutdown order under coordination: the poller stops first (its work is
+  what the ownership guards, so it must finish before anything is
+  released), then the coordinator is cancelled in parallel with the
+  dispatcher drain
 
 ### Changed
 
+- `coordination.lease_duration` must be a whole number of seconds, at least
+  1s, for the `k8s` coordination type: client-go writes the Lease duration
+  truncated to whole seconds and every elector timing derives from it, so a
+  sub-second part would be silently dropped. The default 30s is unaffected
 - `keep.provider_id` must be unique across targets while reconciliation is
   enabled: two targets on one provider would make each target's
   reconciliation resolve the alerts of the other
@@ -186,6 +270,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The dispatcher status could show a fresh counter next to the bookkeeping of
   an earlier delivery (`LastSend`, `LastError`) when a reader was preempted
   between its two reads
+- An all-down poll error carried the upstream URL with its query and the
+  configured filter into the 502 bodies of the non-owner silence lookups and
+  the logs: the endpoint error was wrapped as text, so the transport error
+  rendering could not drop the query
 
 ### Security
 

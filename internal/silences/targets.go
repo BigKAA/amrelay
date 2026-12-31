@@ -1,6 +1,8 @@
 // The read endpoints of the silence management API: the target list
-// (FR-S1) and the current alerts of one target (FR-S2). Both render what
-// the poller published, nothing more.
+// (FR-S1) and the current alerts of one target (FR-S2). The target list
+// renders what the poller published plus the ownership flag (FR-O5); the
+// alerts endpoint answers from the replica's role: the owner's snapshot, or
+// a fresh upstream fetch on a replica that does not own the target.
 package silences
 
 import (
@@ -15,6 +17,7 @@ import (
 type targetView struct {
 	Name       string     `json:"name"`
 	State      string     `json:"state"`
+	Owned      bool       `json:"owned"`
 	URLs       []urlView  `json:"urls"`
 	Firing     int        `json:"firing"`
 	Suppressed int        `json:"suppressed"`
@@ -30,7 +33,8 @@ type urlView struct {
 
 // handleTargets answers GET /api/v1/targets with the target list sorted by
 // name, as the poller publishes it. Before the first poll a target is
-// unknown; after a poll it is active or down.
+// unknown; after a poll it is active or down; a target this replica does
+// not own is unowned, whatever its polls last reported.
 func (h *Handler) handleTargets(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w, http.MethodGet)
@@ -53,6 +57,7 @@ func newTargetView(s poller.Status) targetView {
 	return targetView{
 		Name:       s.Target,
 		State:      targetState(s),
+		Owned:      s.Owned,
 		URLs:       urls,
 		Firing:     s.Firing,
 		Suppressed: s.Suppressed,
@@ -60,11 +65,16 @@ func newTargetView(s poller.Status) targetView {
 	}
 }
 
-// targetState derives the target-level state: unknown before the first
-// poll, otherwise the outcome of the last poll (active when at least one
-// URL answered, down when every URL failed).
+// targetState derives the target-level state. The ownership is checked
+// first (FR-O5): a target this replica does not own is unowned - its last
+// poll result says nothing about now, because this replica stopped polling
+// it. Otherwise: unknown before the first poll, then the outcome of the
+// last poll (active when at least one URL answered, down when every URL
+// failed).
 func targetState(s poller.Status) string {
 	switch {
+	case !s.Owned:
+		return targetStateUnowned
 	case s.LastPoll.IsZero():
 		return targetStateUnknown
 	case s.Up:
@@ -99,18 +109,29 @@ type alertView struct {
 }
 
 // handleTargetAlerts answers GET /api/v1/targets/{target}/alerts with the
-// alerts of the target's last successful poll, in snapshot order (sorted by
-// relayed fingerprint). An unknown target is a 404, not an empty list: the
-// caller asked for a target amrelay does not have.
+// alerts of the target. The owning replica serves its last successful poll
+// snapshot, in snapshot order (sorted by relayed fingerprint); a replica
+// that does not own the target fetches fresh from Alertmanager (an upstream
+// call under the shared limiter) and answers the fresh view, so every
+// replica of a deployment can serve the endpoint while exactly one of them
+// polls (FR-H2). An unknown target is a 404, not an empty list: the caller
+// asked for a target amrelay does not have.
 func (h *Handler) handleTargetAlerts(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w, http.MethodGet)
 		return
 	}
 	target := r.PathValue("target")
-	alerts, ok := h.poller.Alerts(target)
-	if !ok {
-		writeError(w, http.StatusNotFound, errTypeNotFound, "unknown target")
+	alerts, failure := h.lookupAlerts(r.Context(), target)
+	if failure != nil {
+		switch {
+		case failure.unknown:
+			writeError(w, http.StatusNotFound, errTypeNotFound, "unknown target")
+		case failure.refused:
+			writeTooManyConcurrent(w)
+		default:
+			h.writeUpstreamError(w, failure.err)
+		}
 		return
 	}
 	data := make([]alertView, 0, len(alerts))

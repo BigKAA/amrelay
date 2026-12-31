@@ -100,6 +100,11 @@ func TestValidateProblems(t *testing.T) {
 			c.Targets[0].Keep.ProviderID = ""
 		}, "provider_id"},
 		{"bad coordination type", func(c *Config) { c.Coordination.Type = "raft" }, "coordination"},
+		{"identity too long", func(c *Config) { c.Coordination.Identity = strings.Repeat("a", 129) }, "at most 128 characters"},
+		{"identity too long in multi-byte runes", func(c *Config) { c.Coordination.Identity = strings.Repeat("ж", 129) }, "at most 128 characters"},
+		{"identity with control character", func(c *Config) { c.Coordination.Identity = "replica\n1" }, "control characters"},
+		{"identity with DEL", func(c *Config) { c.Coordination.Identity = "repl\x7fa" }, "control characters"},
+		{"identity with C1 control character", func(c *Config) { c.Coordination.Identity = "repl\u0085a" }, "control characters"},
 		{"zero lease duration", func(c *Config) { c.Coordination.LeaseDuration = Duration{} }, "lease_duration"},
 		{"static without shard count", func(c *Config) { c.Coordination.Type = "static" }, "shard_count"},
 		{"static shard index out of range", func(c *Config) {
@@ -170,6 +175,53 @@ func TestValidateProblems(t *testing.T) {
 	}
 }
 
+// The k8s coordination derives every timing from lease_duration and
+// client-go writes the Lease duration truncated to whole seconds, so a
+// sub-second part would be silently dropped. Whole seconds are required;
+// the smallest valid whole-second duration above zero is 1s.
+func TestValidateLeaseDurationWholeSeconds(t *testing.T) {
+	k8sConfig := func(t *testing.T, d time.Duration) *Config {
+		t.Helper()
+		cfg := validConfig(t)
+		cfg.Coordination.Type = "k8s"
+		cfg.Coordination.LeaseDuration = Duration{Duration: d}
+		return cfg
+	}
+
+	t.Run("one and a half seconds is rejected", func(t *testing.T) {
+		err := k8sConfig(t, 1500*time.Millisecond).Validate()
+		const want = "coordination.lease_duration must be a whole number of seconds, at least 1s, got 1.5s"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Validate error = %v, want it to contain %q", err, want)
+		}
+	})
+
+	t.Run("sub-second is rejected", func(t *testing.T) {
+		err := k8sConfig(t, 600*time.Millisecond).Validate()
+		const want = "coordination.lease_duration must be a whole number of seconds, at least 1s, got 600ms"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Validate error = %v, want it to contain %q", err, want)
+		}
+	})
+
+	t.Run("a whole second passes", func(t *testing.T) {
+		if err := k8sConfig(t, time.Second).Validate(); err != nil {
+			t.Fatalf("1s lease_duration rejected: %v", err)
+		}
+	})
+
+	t.Run("the default 30s passes", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.Coordination.Type = "k8s"
+		if cfg.Coordination.LeaseDuration.Duration != 30*time.Second {
+			t.Fatalf("default lease_duration = %v, want 30s", cfg.Coordination.LeaseDuration)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("the default 30s lease_duration rejected: %v", err)
+		}
+	})
+}
+
 func TestValidateListsAllProblems(t *testing.T) {
 	cfg := validConfig(t)
 	cfg.Keep.APIKey = ""
@@ -208,6 +260,32 @@ func TestValidateValidVariants(t *testing.T) {
 		cfg.Coordination.ShardCount = 4
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("static coordination rejected: %v", err)
+		}
+	})
+
+	t.Run("identity at the length limit", func(t *testing.T) {
+		cfg := validConfig(t)
+		cfg.Coordination.Identity = strings.Repeat("a", 128)
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("128 character identity rejected: %v", err)
+		}
+	})
+
+	t.Run("identity at the length limit in multi-byte runes", func(t *testing.T) {
+		cfg := validConfig(t)
+		// The limit is stated in characters: 128 Cyrillic characters are 256
+		// bytes and must pass, while 129 of them must not.
+		cfg.Coordination.Identity = strings.Repeat("ж", 128)
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("128 multi-byte character identity rejected: %v", err)
+		}
+		cfg.Coordination.Identity = strings.Repeat("ж", 129)
+		err := cfg.Validate()
+		if err == nil {
+			t.Fatal("129 multi-byte character identity accepted")
+		}
+		if !strings.Contains(err.Error(), "at most 128 characters") || !strings.Contains(err.Error(), "got 129") {
+			t.Fatalf("error = %v, want the character count in runes", err)
 		}
 	})
 

@@ -91,7 +91,7 @@ type Config struct {
 	QueueSize       int               `yaml:"queue_size,omitempty"`       // event queue capacity (default 10000)
 	ShutdownTimeout Duration          `yaml:"shutdown_timeout,omitempty"` // graceful stop budget (default 15s)
 	Labels          map[string]string `yaml:"labels,omitempty"`           // labels added to every relayed event
-	Coordination    Coordination      `yaml:"coordination,omitempty"`     // replica coordination for fork mode
+	Coordination    Coordination      `yaml:"coordination,omitempty"`     // replica coordination, applies to both relay modes
 	API             API               `yaml:"api,omitempty"`              // main HTTP server (silences, facade)
 	Telemetry       Telemetry         `yaml:"telemetry,omitempty"`        // telemetry HTTP server (metrics, probes, UI)
 	Targets         []Target          `yaml:"targets,omitempty"`          // alertmanager instances
@@ -134,9 +134,15 @@ type Log struct {
 // IsZero hides the section in YAML when nothing is set.
 func (l Log) IsZero() bool { return l.Level == "" && l.Format == "" }
 
-// Coordination configures replica coordination (fork mode).
+// Coordination configures replica coordination. It applies to BOTH relay
+// modes: classic and fork replicas alike poll only the targets they own.
 type Coordination struct {
-	Type          string   `yaml:"type,omitempty"`           // none | static | k8s, default none
+	Type string `yaml:"type,omitempty"` // none | static | k8s, default none
+	// Identity is the holder identity of this replica; only the k8s type
+	// uses it (the Lease holderIdentity). Empty means the OS hostname (the
+	// pod name in Kubernetes). It MUST be unique per replica: two replicas
+	// with one identity would both believe they hold the same Lease.
+	Identity      string   `yaml:"identity,omitempty"`
 	LeaseDuration Duration `yaml:"lease_duration,omitempty"` // default 30s
 	Namespace     string   `yaml:"namespace,omitempty"`
 	ShardIndex    int      `yaml:"shard_index,omitempty"`
@@ -145,7 +151,7 @@ type Coordination struct {
 
 // IsZero hides the section in YAML when nothing is set.
 func (c Coordination) IsZero() bool {
-	return c.Type == "" && c.LeaseDuration.IsZero() && c.Namespace == "" &&
+	return c.Type == "" && c.Identity == "" && c.LeaseDuration.IsZero() && c.Namespace == "" &&
 		c.ShardIndex == 0 && c.ShardCount == 0
 }
 
@@ -338,6 +344,8 @@ var envBindings = []struct {
 	{"AMRELAY_QUEUE_SIZE", setInt(func(c *Config) *int { return &c.QueueSize })},
 	{"AMRELAY_SHUTDOWN_TIMEOUT", setDuration(func(c *Config) *Duration { return &c.ShutdownTimeout })},
 	{"AMRELAY_COORDINATION_TYPE", setNested(func(c *Config) *string { return &c.Coordination.Type })},
+	{"AMRELAY_COORDINATION_IDENTITY", setNested(func(c *Config) *string { return &c.Coordination.Identity })},
+	{"AMRELAY_COORDINATION_LEASE_DURATION", setDuration(func(c *Config) *Duration { return &c.Coordination.LeaseDuration })},
 	{"AMRELAY_COORDINATION_NAMESPACE", setNested(func(c *Config) *string { return &c.Coordination.Namespace })},
 	{"AMRELAY_COORDINATION_SHARD_INDEX", setInt(func(c *Config) *int { return &c.Coordination.ShardIndex })},
 	{"AMRELAY_COORDINATION_SHARD_COUNT", setInt(func(c *Config) *int { return &c.Coordination.ShardCount })},
@@ -648,6 +656,16 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Coordination.Type == "" {
 		cfg.Coordination.Type = "none"
+	}
+	if cfg.Coordination.Identity == "" {
+		// The holder identity defaults to the OS hostname, which in
+		// Kubernetes is the pod name and unique per replica. A lookup
+		// failure leaves it empty: practically impossible on Linux, and
+		// the k8s coordinator reports the empty identity as its own
+		// startup error instead of silently sharing one identity.
+		if host, err := os.Hostname(); err == nil {
+			cfg.Coordination.Identity = host
+		}
 	}
 	if cfg.Coordination.LeaseDuration.IsZero() {
 		cfg.Coordination.LeaseDuration = Duration{Duration: 30 * time.Second}

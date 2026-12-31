@@ -1,8 +1,9 @@
 // Tests for the shared upstream concurrency limit of the silence API: the
 // list refuses over-limit callers with the unavailable envelope, the bound
-// matches the facade's (one limiter width for the whole process), and a
-// refused write counts as a failed operation without an audit record,
-// because nothing reached Alertmanager.
+// matches the facade's (one limiter width for the whole process), a refused
+// write counts as a failed operation without an audit record, because
+// nothing reached Alertmanager, and the fresh lookups of a replica without
+// ownership are bounded the same way.
 package silences
 
 import (
@@ -10,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -230,5 +232,78 @@ func TestSilenceOverLimitWriteCountsErrorWithoutAudit(t *testing.T) {
 	close(release)
 	if r := <-done; r.code != http.StatusOK {
 		t.Errorf("the holding list answered %d, want 200", r.code)
+	}
+}
+
+// TestNonOwnerLookupRefusedWhenLimiterSaturated pins the limiter bound of
+// the fresh lookups on a replica that does not own the target: with the
+// only slot held, the alerts view and the fingerprint create answer 503
+// unavailable at once, the create is counted as a failed operation, and
+// nothing reaches Alertmanager - the lookup fetch included.
+func TestNonOwnerLookupRefusedWhenLimiterSaturated(t *testing.T) {
+	lim := limit.New(1)
+	if !lim.TryAcquire() {
+		t.Fatal("a fresh one-slot limiter had no free slot")
+	}
+	t.Cleanup(lim.Release)
+
+	hs := newCoordinatedHarnessWithOptions(t, func(o *Options) { o.Limiter = lim })
+
+	// The alerts view on the non-owner is refused before the fetch.
+	code, _, body := getJSON(t, hs.h, http.MethodGet, "/api/v1/targets/billing/alerts", "")
+	if code != http.StatusServiceUnavailable || body["errorType"] != errTypeUnavailable {
+		t.Fatalf("non-owner alerts view = (%d, %v), want 503 with errorType %q", code, body["errorType"], errTypeUnavailable)
+	}
+
+	// The same refusal through the fingerprint create, counted as a failed
+	// operation by the handler that records the metric.
+	handler, err := New(Options{
+		Poller:   hs.poller,
+		Registry: hs.reg,
+		Logger:   slog.New(slog.NewJSONHandler(hs.logs, nil)),
+		Now:      func() time.Time { return testNow },
+		Limiter:  lim,
+	})
+	if err != nil {
+		t.Fatalf("New with metrics and the shared limiter: %v", err)
+	}
+	createBody := `{"target":"billing","createdBy":"ops","comment":"c","duration":"1h","fingerprint":"fp-a"}`
+	code, _, body = getJSON(t, handler, http.MethodPost, "/api/v1/silences", createBody)
+	if code != http.StatusServiceUnavailable || body["errorType"] != errTypeUnavailable {
+		t.Fatalf("non-owner fingerprint create = (%d, %v), want 503 with errorType %q", code, body["errorType"], errTypeUnavailable)
+	}
+	if v := opSeriesValue(t, hs.reg, "billing", opCreate, resultError); v != 1 {
+		t.Errorf("create error series = %v, want 1", v)
+	}
+	if v := opSeriesValue(t, hs.reg, "billing", opCreate, resultSuccess); v != 0 {
+		t.Errorf("create success series = %v, want 0", v)
+	}
+
+	// The refusals happened before any Alertmanager fetch: the replica owns
+	// nothing, so the poller is quiet too.
+	if sent := hs.am.requests(http.MethodGet, "/api/v2/alerts"); len(sent) != 0 {
+		t.Errorf("the lookup reached Alertmanager %d times, want 0", len(sent))
+	}
+	if sent := hs.am.requests(http.MethodPost, "/api/v2/silences"); len(sent) != 0 {
+		t.Errorf("the create reached Alertmanager %d times, want 0", len(sent))
+	}
+}
+
+// TestNonOwnerLookupReleasesSlotOnUpstreamFailure pins the slot release on
+// the lookup error path: a failed fresh fetch on a non-owner releases its
+// limiter slot, so with a one-slot limiter the next request reaches the
+// still dead upstream again instead of being refused with 503 - the lookup
+// must not wedge the shared limit.
+func TestNonOwnerLookupReleasesSlotOnUpstreamFailure(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	dead.Close()
+	hs := newCoordinatedHarnessWithOptions(t, func(o *Options) { o.Limiter = limit.New(1) }, dead.URL)
+
+	for i := 1; i <= 2; i++ {
+		code, _, body := getJSON(t, hs.h, http.MethodGet, "/api/v1/targets/billing/alerts", "")
+		if code != http.StatusBadGateway || body["errorType"] != errTypeUpstream {
+			t.Fatalf("alerts view %d = (%d, %v), want 502 %q (a refused request would answer 503 %q)",
+				i, code, body["errorType"], errTypeUpstream, errTypeUnavailable)
+		}
 	}
 }

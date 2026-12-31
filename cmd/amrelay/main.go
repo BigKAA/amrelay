@@ -24,6 +24,7 @@ import (
 
 	"github.com/BigKAA/amrelay/internal/auth"
 	"github.com/BigKAA/amrelay/internal/config"
+	"github.com/BigKAA/amrelay/internal/coordination"
 	"github.com/BigKAA/amrelay/internal/dispatcher"
 	"github.com/BigKAA/amrelay/internal/facade"
 	"github.com/BigKAA/amrelay/internal/limit"
@@ -148,12 +149,17 @@ func loadValidatedConfig(args []string) (*config.Config, error) {
 
 // runServe loads and validates the configuration, builds the logger with the
 // configured secret values, then starts the servers: telemetry first with
-// readiness turning true right after it is up, then the API server, then the
-// event dispatcher, then the per-target poller whose Events callback feeds
-// the dispatcher. On an interruption signal readiness turns false at once,
-// the poller stops first (its requests are cancelled through the poller
-// context), the dispatcher drains its queues within shutdown_timeout, the
-// API server shuts down within the same budget, and telemetry stops last.
+// readiness turning true once it is up and the coordination channel is
+// established, then the API server, then the event dispatcher, then the
+// replica coordinator and the per-target poller whose Events callback feeds
+// the dispatcher (the coordinator hands every owned target to the poller
+// through the Acquired hook). On an interruption signal readiness turns
+// false at once, the poller stops first (its requests are cancelled through
+// the poller context; its work is what the coordinator's ownership guards),
+// the coordinator context is cancelled in parallel with the dispatcher
+// drain (in k8s mode that cancellation releases the Leases, FR-H5), the
+// dispatcher drains its queues within shutdown_timeout, the API server
+// shuts down within the same budget, and telemetry stops last.
 func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdout, stderr io.Writer) int {
 	cfg, err := loadValidatedConfig(args)
 	if err != nil {
@@ -194,13 +200,21 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		}
 	}
 
-	ready := &atomic.Bool{}
+	// Readiness (FR-O2): the configuration is loaded here, so the two
+	// conditions that remain are telemetry being up and the coordination
+	// channel being established. Both are plain atomics: the coordinator's
+	// Connected hook sets coordinationReady from its goroutine (for none
+	// and static at the start of Run; in k8s mode only after the
+	// Kubernetes API answered), and the telemetry goroutine reads both.
+	started := &atomic.Bool{}
+	coordinationReady := &atomic.Bool{}
+	ready := func() bool { return started.Load() && coordinationReady.Load() }
 
 	// Telemetry first: constructed and started before anything else, it is
 	// the dependency-free server (FR-O3).
 	telemetry, err := server.NewTelemetry(server.TelemetryOptions{
 		Listen:   cfg.Telemetry.Listen,
-		Ready:    ready.Load,
+		Ready:    ready,
 		CertFile: cfg.Telemetry.TLS.CertFile,
 		KeyFile:  cfg.Telemetry.TLS.KeyFile,
 		Logger:   logger,
@@ -210,7 +224,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		return 1
 	}
 	telemetry.Start()
-	ready.Store(true) // readiness once the configuration is loaded and telemetry is up
+	started.Store(true) // telemetry is up; readiness waits for the coordinator's Connected
 	logger.Info("telemetry server started", "addr", telemetry.Addr().String())
 
 	// Everything below is constructed before it is started: the API routes
@@ -222,11 +236,13 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	// down there - on every path below it is constructed but never started,
 	// so it has no queues to drain and its Shutdown would only re-drain
 	// events that were never enqueued (the poller that produces them starts
-	// later).
+	// later). The same holds for the coordinator and the poller: both are
+	// constructed here and their Run loops start only after api.Start, so
+	// nothing of theirs can be left running behind a failStart.
 	var api *server.API
 	failStart := func(message string, err error) int {
 		logger.Error(message, "error", err)
-		ready.Store(false)
+		started.Store(false)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
 		defer cancel()
 		if api != nil {
@@ -288,6 +304,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	// startup. With keep.reconcile_enabled false the whole step is off and
 	// the poller gets no hook at all.
 	var reconcileHook func(ctx context.Context, target string, tracked func() map[string]struct{}, emit func([]state.Event))
+	var acquireHook func(target string)
 	if cfg.Keep.ReconcileOn() {
 		rec, err := reconcile.New(reconcile.Options{
 			Config:   cfg,
@@ -299,6 +316,11 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 			return failStart("cannot start reconciler", err)
 		}
 		reconcileHook = rec.AfterPoll
+		// The reconciliation runs at start (FR-R1) also under coordination:
+		// the OnAcquired hook forces the step on the first successful poll
+		// of every new ownership session, so a target that moved here from
+		// another replica is reconciled at once.
+		acquireHook = rec.Trigger
 		for _, t := range cfg.Targets {
 			if t.Keep.ProviderID == "" {
 				logger.Warn("reconciliation disabled for target; keep.provider_id is not set", "target", t.Name)
@@ -310,12 +332,17 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 
 	// The poller produces the alert events: one goroutine per target, with
 	// the metrics on the telemetry registry. Its batches go into the
-	// dispatcher queue; drops are counted and logged by the dispatcher.
+	// dispatcher queue; drops are counted and logged by the dispatcher. A
+	// coordinator always exists (a coordination type is always configured),
+	// so the poller always runs coordinated: it starts every target unowned
+	// and waits for the coordinator's grant.
 	p, err := poller.New(poller.Options{
-		Config:    cfg,
-		Registry:  telemetry.Registry(),
-		Logger:    logger,
-		UserAgent: "amrelay/" + version,
+		Config:      cfg,
+		Registry:    telemetry.Registry(),
+		Logger:      logger,
+		UserAgent:   "amrelay/" + version,
+		Coordinated: true,
+		OnAcquired:  acquireHook,
 		Events: func(target string, batch []state.Event) {
 			logger.Debug("events batch enqueued", "target", target, "events", len(batch), "accepted", d.Enqueue(target, batch))
 		},
@@ -323,6 +350,27 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	})
 	if err != nil {
 		return failStart("cannot start poller", err)
+	}
+
+	// The coordinator decides which targets this replica owns (FR-H). Its
+	// hooks hand every grant and every loss straight to the poller, whose
+	// callbacks return at once and never block (the poller contract). The
+	// Connected hook completes the readiness gate; in k8s mode the factory
+	// resolves the namespace and the in-cluster client, and a failure to do
+	// so (for example outside a cluster) exits through failStart.
+	coordinator, err := coordination.New(coordination.Options{
+		Config: cfg,
+		Hooks: coordination.Hooks{
+			Acquired:  p.Acquired,
+			Lost:      p.Lost,
+			Connected: func() { coordinationReady.Store(true) },
+		},
+		Registry: telemetry.Registry(),
+		Logger:   logger,
+		Identity: cfg.Coordination.Identity,
+	})
+	if err != nil {
+		return failStart("cannot start coordinator", err)
 	}
 
 	// Fork mode adds the silence management API and the Alertmanager facade
@@ -356,12 +404,38 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		facadeHandler.Mount(api)
 	}
 
-	// Registration is complete: bring the components up in the same order
-	// as before - API first (its listener is already bound, requests queued
-	// during startup simply wait), then the dispatcher, then the poller.
+	// Registration is complete: bring the components up in order - API
+	// first (its listener is already bound, requests queued during startup
+	// simply wait), then the dispatcher, then the coordinator (its grants
+	// reach the poller through the Acquired hooks even before the poller
+	// goroutines start: a grant received while a target waits is observed
+	// at once), then the poller.
 	api.Start()
 	logger.Info("api server started", "addr", api.Addr().String())
 	d.Start()
+
+	coordCtx, cancelCoord := context.WithCancel(ctx)
+	defer cancelCoord()
+	coordDone := make(chan struct{})
+	go func() {
+		defer close(coordDone)
+		coordinator.Run(coordCtx)
+	}()
+
+	owned := 0
+	for _, t := range cfg.Targets {
+		if coordinator.Owns(t.Name) {
+			owned++
+		}
+	}
+	// The wiring log stays at the type and the target counts: the k8s
+	// coordinator logs the resolved namespace, identity and lease duration
+	// itself at the start of Run, and for none/static the identity and the
+	// lease duration play no role.
+	logger.Info("coordination started",
+		"type", cfg.Coordination.Type,
+		"owned", owned,
+		"targets", len(cfg.Targets))
 
 	pollCtx, cancelPoll := context.WithCancel(ctx)
 	defer cancelPoll()
@@ -395,7 +469,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 		signalled = true
 	}
 
-	ready.Store(false) // readiness flips at once; liveness stays up
+	started.Store(false) // readiness flips at once; liveness stays up
 	logger.Info("shutdown signal received")
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout.Duration)
@@ -403,9 +477,16 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
-		// The poller stops first: it is the producer of alert events. Its
-		// requests are bound to pollCtx, so a hanging Alertmanager cannot
-		// delay the stop; the wait is bounded by the shutdown budget anyway.
+		// The poller stops first: it is the producer of alert events, and
+		// its work is exactly what the ownership guards - everything it does
+		// for a target must be finished before the coordinator releases
+		// anything (in k8s mode the Lease, FR-H5), or the target's new owner
+		// would start while this replica is still acting on it. client-go
+		// documents the same rule for ReleaseOnCancel: all code guarded by
+		// the Lease must have completed before the context is cancelled.
+		// The poller's requests are bound to pollCtx, so a hanging
+		// Alertmanager cannot delay the stop; the wait is bounded by the
+		// shutdown budget anyway.
 		cancelPoll()
 		select {
 		case <-pollDone:
@@ -417,13 +498,26 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 				logger.Warn("poller did not stop within the shutdown budget")
 			}
 		}
-		// The dispatcher drains next: it is the consumer of the events the
+		// The coordinator is cancelled next, and its Run returns in parallel
+		// with the dispatcher drain: in k8s mode this cancellation releases
+		// the Leases (FR-H5), and such a release can take up to the renew
+		// deadline when the Kubernetes API hangs, so it must not eat the
+		// drain budget. The bounded wait below only confirms the stop.
+		cancelCoord()
+		// The dispatcher drains: it is the consumer of the events the
 		// poller just stopped producing. It keeps delivering within the
 		// remaining budget; when the budget ends, the leftovers are counted
 		// as failed with reason shutdown and logged per target by the
 		// dispatcher itself.
 		if err := d.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
 			logger.Warn("dispatcher did not drain within the shutdown budget")
+		}
+		select {
+		case <-coordDone:
+		case <-shutdownCtx.Done():
+			if errors.Is(shutdownCtx.Err(), context.DeadlineExceeded) {
+				logger.Warn("coordinator did not stop within the shutdown budget")
+			}
 		}
 		if err := api.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
 			// context.Canceled is not a failure: the second-signal fast exit
