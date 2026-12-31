@@ -8,6 +8,7 @@ package silences
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -109,9 +110,29 @@ func (h *Handler) createSilence(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errTypeBadData, err.Error())
 		return
 	}
-	matchers, err := h.resolveSelector(req.Target, req, h.pollerAlerts(req.Target))
+	// The fingerprint selector resolves against the alerts view of this
+	// replica: the owner's snapshot, or a fresh upstream fetch on a
+	// non-owner (FR-H2) - so every replica of a deployment can silence by
+	// fingerprint while exactly one of them polls. The fetch is lazy: a
+	// matchers selector needs no alerts and reaches no upstream.
+	matchers, err := h.resolveSelector(req.Target, req, func() ([]alertmanager.Alert, error) {
+		return h.lookupAlertsForCreate(r.Context(), req.Target)
+	})
 	if err != nil {
-		writeSelectorError(w, err)
+		var se *selectorError
+		if errors.As(err, &se) {
+			writeSelectorError(w, err)
+			return
+		}
+		// The alerts lookup itself failed: an upstream call that never
+		// created anything - counted as a failed operation, audited by no
+		// one, answered through the shared upstream mapping.
+		h.metrics.record(req.Target, opCreate, resultError)
+		if errors.Is(err, errLookupRefused) {
+			writeTooManyConcurrent(w)
+			return
+		}
+		h.writeUpstreamError(w, err)
 		return
 	}
 
@@ -197,8 +218,10 @@ func (e *selectorError) Error() string { return e.text }
 // resolveSelector validates the selector fields and renders the matchers of
 // the silence: the caller's matchers as they came (isRegex defaults to
 // false through the JSON decode), or the matchers built from an alert's
-// original labels when a fingerprint is given.
-func (h *Handler) resolveSelector(target string, req createRequest, alerts []alertmanager.Alert) ([]alertmanager.Matcher, error) {
+// original labels when a fingerprint is given. The lookup runs only on the
+// fingerprint branch and only after the selector shape validated, so a
+// malformed request never reaches Alertmanager.
+func (h *Handler) resolveSelector(target string, req createRequest, lookup func() ([]alertmanager.Alert, error)) ([]alertmanager.Matcher, error) {
 	fingerprintSet := req.Fingerprint != ""
 	matchersSet := len(req.Matchers) > 0
 	// Both set, or neither: a matchers array that is present but empty is
@@ -213,6 +236,10 @@ func (h *Handler) resolveSelector(target string, req createRequest, alerts []ale
 			}
 		}
 		return alertMatchers(req.Matchers), nil
+	}
+	alerts, err := lookup()
+	if err != nil {
+		return nil, err
 	}
 	return h.matchersForFingerprint(target, req.Fingerprint, alerts)
 }
@@ -260,11 +287,28 @@ func writeSelectorError(w http.ResponseWriter, err error) {
 	writeError(w, http.StatusBadRequest, errTypeBadData, err.Error())
 }
 
-// pollerAlerts returns the published alert snapshot of a target the handler
-// already knows exists.
-func (h *Handler) pollerAlerts(target string) []alertmanager.Alert {
-	alerts, _ := h.poller.Alerts(target)
-	return alerts
+// errLookupRefused marks the limiter refusal of the alerts lookup; the
+// caller renders the too-many-concurrent answer and counts a failed
+// operation.
+var errLookupRefused = errors.New("silences: alerts lookup refused by the upstream limiter")
+
+// lookupAlertsForCreate adapts lookupAlerts for the create selector: the
+// target was already checked as known, and the failure shapes the caller
+// distinguishes are the refusal and the upstream error.
+func (h *Handler) lookupAlertsForCreate(ctx context.Context, target string) ([]alertmanager.Alert, error) {
+	alerts, failure := h.lookupAlerts(ctx, target)
+	if failure == nil {
+		return alerts, nil
+	}
+	if failure.refused {
+		return nil, errLookupRefused
+	}
+	if failure.err != nil {
+		return nil, failure.err
+	}
+	// The lookup reported an unknown target, which the Client check above
+	// makes impossible; answer it as an unknown fingerprint miss.
+	return nil, &selectorError{text: fmt.Sprintf("target %q: unknown fingerprint", target), notFound: true}
 }
 
 // originalLabels returns the labels the matchers must be built from: the

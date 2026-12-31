@@ -11,6 +11,16 @@
 // tracker. A failed poll never changes what the read endpoints answer: they
 // show the last known state, the same rule the telemetry follows.
 //
+// Replica coordination: the ownership decides where the alert views come
+// from (FR-H2). The replica that owns the target answers from its published
+// snapshot without I/O. A replica that does not own it fetches fresh from
+// Alertmanager through Poller.LookupAlerts with the request context - the
+// fetch is an upstream call and shares the limiter with the silence writes
+// and the facade - so every replica of a deployment can silence by
+// fingerprint and serve the alerts view while exactly one of them polls.
+// Operations that need no poll state (create by matchers, delete, list and
+// get silences) are served by any replica unchanged.
+//
 // The routes are registered only in fork mode: in classic mode the
 // endpoints do not exist and the mux answers 404 (FR-S8).
 //
@@ -20,6 +30,7 @@
 package silences
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +40,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/BigKAA/amrelay/internal/alertmanager"
 	"github.com/BigKAA/amrelay/internal/limit"
 	"github.com/BigKAA/amrelay/internal/poller"
 )
@@ -54,6 +66,7 @@ const (
 	targetStateActive  = "active"
 	targetStateDown    = "down"
 	targetStateUnknown = "unknown"
+	targetStateUnowned = "unowned"
 )
 
 // defaultBodyReadTimeout bounds the time the create request body may take
@@ -152,6 +165,38 @@ func New(opts Options) (*Handler, error) {
 // metric counts the refusal.
 func writeTooManyConcurrent(w http.ResponseWriter) {
 	writeError(w, http.StatusServiceUnavailable, errTypeUnavailable, errorTooManyConcurrent)
+}
+
+// lookupFailure explains why lookupAlerts returned no alerts.
+type lookupFailure struct {
+	unknown bool  // the target is not in the configuration
+	refused bool  // the upstream limiter had no free slot
+	err     error // the upstream fetch failed
+}
+
+// lookupAlerts resolves the alerts of one target for the handler (FR-H2):
+// the owner's published snapshot without I/O, or a fresh fetch from
+// Alertmanager on a replica that does not own the target. The fetch is an
+// upstream call and shares the limiter with the other upstream calls of the
+// handler; without a free slot it is refused at once. A loss landing in the
+// window between the ownership check and the poller call lets that one
+// fetch through without a slot; the next lookup takes the guarded path
+// again.
+func (h *Handler) lookupAlerts(ctx context.Context, target string) ([]alertmanager.Alert, *lookupFailure) {
+	if !h.poller.Owns(target) {
+		if !h.limiter.TryAcquire() {
+			return nil, &lookupFailure{refused: true}
+		}
+		defer h.limiter.Release()
+	}
+	alerts, known, err := h.poller.LookupAlerts(ctx, target)
+	switch {
+	case err != nil:
+		return nil, &lookupFailure{err: err}
+	case !known:
+		return nil, &lookupFailure{unknown: true}
+	}
+	return alerts, nil
 }
 
 // Register mounts the silence API routes on the registrar. The method
