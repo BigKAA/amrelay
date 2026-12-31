@@ -519,18 +519,22 @@ func (p *Poller) Client(target string) (*alertmanager.Client, bool) {
 
 // LookupAlerts answers the alerts question for the silence API from the
 // role this replica currently has for the target. The owner reports its
-// published snapshot without I/O. A replica that does not own the target
-// (not owned yet, or lost) fetches fresh from Alertmanager with the REQUEST
-// context, so the caller's disconnect and the body deadlines apply, and
-// applies the configured labels through a merger built for this call: the
-// target goroutine's merger keeps per-label conflict bookkeeping that is
-// not safe for concurrent use, and on this path conflicts are logged at
-// Debug because the owner already reports them at Warn. The result carries
-// the snapshot shape: final labels, the source fields, sorted by relayed
-// fingerprint. An error comes back only when every URL of the target is
-// unreachable (the handler maps it to an upstream answer); an unknown
-// target reports false with no error. The lookup never touches the tracker
-// or the published snapshots.
+// published snapshot without I/O. Right after a grant that snapshot is
+// still empty: until the first successful poll of the new session the
+// owner answers an empty list (so a fingerprint create reports the unknown
+// fingerprint 404) where a non-owner would fetch fresh - a one-poll window
+// every ownership handover passes through. A replica that does not own the
+// target (not owned yet, or lost) fetches fresh from Alertmanager with the
+// REQUEST context, so the caller's disconnect and the body deadlines
+// apply, and applies the configured labels through a merger built for this
+// call: the target goroutine's merger keeps per-label conflict bookkeeping
+// that is not safe for concurrent use, and on this path conflicts are
+// logged at Debug because the owner already reports them at Warn. The
+// result carries the snapshot shape: final labels, the source fields,
+// sorted by relayed fingerprint. An error comes back only when every URL
+// of the target is unreachable (the handler maps it to an upstream
+// answer); an unknown target reports false with no error. The lookup never
+// touches the tracker or the published snapshots.
 func (p *Poller) LookupAlerts(ctx context.Context, target string) ([]alertmanager.Alert, bool, error) {
 	w, ok := p.worker(target)
 	if !ok {

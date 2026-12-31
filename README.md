@@ -22,6 +22,8 @@ Several amrelay replicas can share one set of Alertmanagers: every target is pol
 
 A replica that does not own a target does not poll it: the target status carries `owned: false` and the state `unowned`. It still serves the whole silence API and the Alertmanager facade - alert views and fingerprint-based silences are answered from a fresh Alertmanager fetch on such a replica, so any replica of a deployment can serve any request while exactly one of them polls.
 
+The owning replica answers alert views from its published snapshot without I/O. Right after a handover that snapshot is still empty: until the first successful poll of the new session an alert view is empty and a fingerprint-based silence answers 404 `unknown fingerprint`, where a replica that does not own the target would fetch fresh. The window closes with the first poll, which starts at once after the grant.
+
 Metric `amrelay_lease_active{target}` is 1 on the owning replica and 0 everywhere else. Two alerting rules cover a multi-replica deployment:
 
 - `amrelay_lease_active{target} == 1 and amrelay_up{target} == 0` - the owner sees the target down;
