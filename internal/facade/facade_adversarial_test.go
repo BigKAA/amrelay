@@ -189,6 +189,28 @@ func TestFacadeMetricLabelsBoundedForHostileTargets(t *testing.T) {
 	}
 }
 
+// TestFacadeMethodLabelBounded pins that a wrong method on a facade path is
+// recorded under the constant "other" method label: the routes are
+// method-less patterns, so an unbounded label would let any caller create a
+// series per arbitrary method token.
+func TestFacadeMethodLabelBounded(t *testing.T) {
+	hs := newHarness(t)
+	code, _, body := call(t, hs.url, "PATCH", "/am/billing/api/v2/status", "", nil)
+	if code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d (%q), want 405", code, body)
+	}
+
+	series := facadeSeries(t, hs.reg)
+	if series["billing|other|status|405"] != 1 {
+		t.Errorf("series = %v, want exactly one series under the other method label", series)
+	}
+	for key := range series {
+		if strings.Contains(key, "PATCH") {
+			t.Errorf("metric series %q carries the raw bogus method token", key)
+		}
+	}
+}
+
 // TestFacadeCallerHeadersNeverForwardedExtended pins the identity headers the
 // earlier header test does not cover: a duplicated Authorization header (two
 // header lines), X-Real-IP and Proxy-Authorization never reach Alertmanager.

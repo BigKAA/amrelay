@@ -16,6 +16,10 @@
 // The routes are registered only in fork mode: in classic mode /am/* does
 // not exist and the mux answers 404 (FR-S8).
 //
+// An unauthenticated request answers the authentication middleware's
+// Prometheus-style envelope, not the facade's Alertmanager shape: the
+// middleware wraps the whole API mux and runs before the routes.
+//
 // Concurrency: the same lock-free shape as the silence API - the poller
 // hands out clients that are safe for concurrent use, and the handler owns
 // nothing mutable.
@@ -162,12 +166,13 @@ func (h *Handler) mountCatchAll(r Registrar) {
 }
 
 // finish records the metric of one answered route and the Debug access log
-// line. It runs for every facade request; headers are never logged.
+// line. It runs for every facade request; headers are never logged. The
+// metric carries the bounded method label, the access log the raw method.
 func (h *Handler) finish(r *http.Request, route string, code int, start time.Time) {
 	duration := time.Since(start)
 	target := metricTarget(r.PathValue("target"))
 	if route != routeOther {
-		h.metrics.record(target, r.Method, route, strconv.Itoa(code))
+		h.metrics.record(target, metricMethod(r.Method), route, strconv.Itoa(code))
 	}
 	h.logger.Debug("facade request",
 		"target", target,
@@ -176,6 +181,24 @@ func (h *Handler) finish(r *http.Request, route string, code int, start time.Tim
 		"code", code,
 		"duration", duration,
 	)
+}
+
+// methodOther is the method label for requests whose method is outside the
+// constant set below.
+const methodOther = "other"
+
+// metricMethod bounds the method label of the facade metric to the method
+// names the facade routes deal with: the routes are method-less patterns, so
+// a wrong method is answered by the route wrapper itself (a JSON 405) and
+// would otherwise still create a series per arbitrary method token any
+// caller can send. Values outside the known methods collapse into "other".
+func metricMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodPost, http.MethodDelete:
+		return method
+	default:
+		return methodOther
+	}
 }
 
 // metricTarget maps the requested target name to its metric label: names

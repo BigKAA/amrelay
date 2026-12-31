@@ -7,8 +7,9 @@
 //
 // Requests under /am/ that no route claimed are access-logged but not
 // counted: they carry no route. Unknown target names are recorded under the
-// "unknown" label when they do not match the target name pattern, so a
-// hostile caller cannot grow the label cardinality.
+// "unknown" label when they do not match the target name pattern, and method
+// values outside GET, POST and DELETE collapse into "other", so a hostile
+// caller cannot grow the label cardinality.
 //
 // Two handlers built with the same registry fail with a registration error:
 // silently reusing collectors across handlers would merge the state of two
