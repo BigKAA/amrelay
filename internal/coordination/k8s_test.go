@@ -97,22 +97,26 @@ func leaseCount(cs *fake.Clientset, namespace string) int {
 
 // gatedClient fails the discovery ping until the gate opens; everything
 // else is forwarded to the wrapped clientset. It simulates an API server
-// that is not reachable yet (FR-O2).
+// that is not reachable yet (FR-O2) and counts every probe, so tests can
+// pin that no ping happened at all.
 type gatedClient struct {
 	kubernetes.Interface
-	gate *atomic.Bool
+	gate   *atomic.Bool
+	probes *atomic.Int32
 }
 
 func (c gatedClient) Discovery() discovery.DiscoveryInterface {
-	return gatedDiscovery{gate: c.gate}
+	return gatedDiscovery{gate: c.gate, probes: c.probes}
 }
 
 type gatedDiscovery struct {
 	discovery.DiscoveryInterface // only ServerVersion is called; the rest stays nil
 	gate                         *atomic.Bool
+	probes                       *atomic.Int32
 }
 
 func (d gatedDiscovery) ServerVersion() (*version.Info, error) {
+	d.probes.Add(1)
 	if d.gate.Load() {
 		return &version.Info{GitVersion: "v1.0.0-gated"}, nil
 	}
@@ -304,6 +308,16 @@ func TestK8sTwoCoordinatorsHandover(t *testing.T) {
 		_, acquired, _ := contender.rec.calls()
 		return len(acquired) >= 1
 	})
+	// The amrelay.target label survives the handover: the contender updates
+	// the existing Lease in place, and LeaseLock.Update re-applies the lock
+	// labels, so kubectl keeps selecting the Lease by the target name.
+	lease = leaseFromFake(t, cs, ns, "amrelay-0c95c7ece1ce1a97")
+	if got := lease.Labels[targetLabelKey]; got != "billing" {
+		t.Errorf("label %s = %q after the handover, want %q", targetLabelKey, got, "billing")
+	}
+	if holder := holderOf(lease); holder != contender.identity {
+		t.Errorf("holderIdentity = %q after the handover, want %q", holder, contender.identity)
+	}
 	if _, _, lost := owner.rec.calls(); len(lost) != 1 {
 		t.Errorf("the owner's Lost fired %d times, want exactly the one graceful release", len(lost))
 	}
@@ -604,6 +618,136 @@ func TestK8sShutdownReleasesLease(t *testing.T) {
 	}
 }
 
+// Run returns only after EVERY elector returned: with two targets the
+// cancellation releases both Leases, so when Run returns both holders are
+// empty and the replica holds nothing (FR-H5).
+func TestK8sRunReturnsAfterEveryElector(t *testing.T) {
+	const ns = "amrelay-test"
+	cs := fake.NewSimpleClientset()
+	rec := &hookRecorder{}
+	c, err := New(Options{
+		Config:   k8sTestConfig(ns, time.Second, "billing", "network"),
+		Hooks:    rec.hooks(),
+		Client:   cs,
+		Identity: "replica-both",
+		Logger:   discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	stop := runCoordinator(t, c)
+	rec.waitAcquired(t, 2)
+	stop()
+
+	for _, target := range []string{"billing", "network"} {
+		lease := leaseFromFake(t, cs, ns, leaseName(target))
+		if holder := holderOf(lease); holder != "" {
+			t.Errorf("holderIdentity of %s = %q after Run returned, want an empty holder", lease.Name, holder)
+		}
+		if c.Owns(target) {
+			t.Errorf("Owns(%s) = true after Run returned", target)
+		}
+	}
+}
+
+// The loss path releases the Lease too: after the failed renew window
+// client-go's release() runs even without a cancelled context, so the
+// holder is empty once the release's update lands. The reactor refuses
+// every update that carries a holder (each renewal attempt issues two -
+// the fast path and the slow path) and lets the release through: a release
+// update is recognizable by its cleared holder, which keeps the test
+// independent of how many renewal attempts raced the window's boundary.
+func TestK8sLossReleasesLease(t *testing.T) {
+	const ns = "amrelay-test"
+	cs := fake.NewSimpleClientset()
+	rec := &hookRecorder{}
+	cs.PrependReactor("update", "leases", func(action ktesting.Action) (bool, runtime.Object, error) {
+		lease := action.(ktesting.UpdateAction).GetObject().(*coordinationv1.Lease)
+		if lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity == "" {
+			// client-go's release clears the holder: let it through, this
+			// test asserts exactly that release.
+			return false, nil, nil
+		}
+		return true, nil, errors.New("api server refuses lease updates")
+	})
+	c, err := New(Options{
+		Config:   k8sTestConfig(ns, time.Second, "billing"),
+		Hooks:    rec.hooks(),
+		Client:   cs,
+		Identity: "replica-loss-release",
+		Logger:   discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	stop := runCoordinator(t, c)
+
+	// The acquire is a Create, so it succeeds despite the refused updates.
+	rec.waitAcquired(t, 1)
+	// Renewals fail: the renew window expires, the elector loses the Lease
+	// and releases it before Run's loss callback fires.
+	waitDeadline(t, "the loss report", 6*time.Second, func() bool {
+		_, _, lost := rec.calls()
+		return len(lost) >= 1
+	})
+	if c.Owns("billing") {
+		t.Error("Owns(billing) = true after the loss")
+	}
+	// The release is the only update that ever succeeds, so the holder stays
+	// empty even once the elector loop restarts (its acquires are refused
+	// with the rest) - the check below is stable, not a race.
+	lease := leaseFromFake(t, cs, ns, leaseName("billing"))
+	if holder := holderOf(lease); holder != "" {
+		t.Errorf("holderIdentity = %q after the loss, want the release to have cleared it", holder)
+	}
+	stop()
+}
+
+// Run with an already cancelled context returns at once in k8s mode: the
+// channel probe never runs (no ServerVersion call), no elector starts (no
+// Lease object), and no hook fires.
+func TestK8sCancelledContextSkipsChannel(t *testing.T) {
+	const ns = "amrelay-test"
+	cs := fake.NewSimpleClientset()
+	rec := &hookRecorder{}
+	var gate atomic.Bool
+	var probes atomic.Int32
+	c, err := New(Options{
+		Config:   k8sTestConfig(ns, time.Second, "billing"),
+		Hooks:    rec.hooks(),
+		Client:   gatedClient{Interface: cs, gate: &gate, probes: &probes},
+		Identity: "replica-cancelled",
+		Logger:   discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Run(ctx)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return for an already cancelled context")
+	}
+	if n := probes.Load(); n != 0 {
+		t.Errorf("ServerVersion called %d times, want 0 on a cancelled context", n)
+	}
+	if n := leaseCount(cs, ns); n != 0 {
+		t.Errorf("%d leases exist after a cancelled Run, want 0", n)
+	}
+	if connected, acquired, lost := rec.calls(); connected != 0 || len(acquired) != 0 || len(lost) != 0 {
+		t.Errorf("hooks fired on a cancelled context (connected=%d acquired=%v lost=%v), want none", connected, acquired, lost)
+	}
+	if c.Ready() {
+		t.Error("Ready = true after a cancelled Run, want false: the channel was never probed")
+	}
+}
+
 // While the Kubernetes API is not reachable, the coordinator stays not
 // ready, Connected is not called and no elector runs (no Lease is created);
 // the first successful probe fires Connected exactly once and only then do
@@ -614,10 +758,11 @@ func TestK8sReadinessGate(t *testing.T) {
 	reg := prometheus.NewPedanticRegistry()
 	rec := &hookRecorder{}
 	var gate atomic.Bool
+	var probes atomic.Int32
 	c, err := New(Options{
 		Config:   k8sTestConfig(ns, time.Second, "billing"),
 		Hooks:    rec.hooks(),
-		Client:   gatedClient{Interface: cs, gate: &gate},
+		Client:   gatedClient{Interface: cs, gate: &gate, probes: &probes},
 		Identity: "replica-gate",
 		Registry: reg,
 		Logger:   discardLogger(),
