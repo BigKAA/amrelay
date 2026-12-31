@@ -26,11 +26,12 @@ import (
 	"github.com/BigKAA/amrelay/internal/config"
 )
 
-// Authenticator types as configured by api.auth.type.
+// Authenticator types as configured by api.auth.type. Exported so callers
+// outside the package name the types instead of repeating string literals.
 const (
-	kindNone   = "none"
-	kindBasic  = "basic"
-	kindBearer = "bearer"
+	TypeNone   = "none"
+	TypeBasic  = "basic"
+	TypeBearer = "bearer"
 )
 
 // subjectBearer is the subject of bearer-token requests: tokens carry no
@@ -66,9 +67,9 @@ type basicUser struct {
 // configuration cannot silently serve unauthenticated.
 func New(cfg config.Auth) (*Authenticator, error) {
 	switch cfg.Type {
-	case "", kindNone:
-		return &Authenticator{kind: kindNone}, nil
-	case kindBasic:
+	case "", TypeNone:
+		return &Authenticator{kind: TypeNone}, nil
+	case TypeBasic:
 		users := make([]basicUser, 0, len(cfg.Users))
 		for _, u := range cfg.Users {
 			users = append(users, basicUser{
@@ -77,13 +78,13 @@ func New(cfg config.Auth) (*Authenticator, error) {
 				username:     u.Username,
 			})
 		}
-		return &Authenticator{kind: kindBasic, users: users}, nil
-	case kindBearer:
+		return &Authenticator{kind: TypeBasic, users: users}, nil
+	case TypeBearer:
 		tokens := make([][sha256.Size]byte, 0, len(cfg.Tokens))
 		for _, t := range cfg.Tokens {
 			tokens = append(tokens, sha256.Sum256([]byte(t)))
 		}
-		return &Authenticator{kind: kindBearer, tokens: tokens}, nil
+		return &Authenticator{kind: TypeBearer, tokens: tokens}, nil
 	default:
 		return nil, fmt.Errorf("unknown api.auth type %q", cfg.Type)
 	}
@@ -92,7 +93,7 @@ func New(cfg config.Auth) (*Authenticator, error) {
 // Enabled reports whether the authenticator checks credentials. The
 // pass-through authenticator (type none) is disabled: wiring uses it to
 // decide between an authenticated and an unauthenticated server.
-func (a *Authenticator) Enabled() bool { return a.kind != kindNone }
+func (a *Authenticator) Enabled() bool { return a.kind != TypeNone }
 
 // Wrap wraps next with the authentication check, so every route registered
 // on the wrapped handler sits behind it. The disabled authenticator returns
@@ -127,8 +128,8 @@ func (a *Authenticator) authenticate(r *http.Request) (string, bool) {
 	}
 
 	switch a.kind {
-	case kindBasic:
-		if !strings.EqualFold(scheme, kindBasic) {
+	case TypeBasic:
+		if !strings.EqualFold(scheme, TypeBasic) {
 			a.logFailure(r, "malformed")
 			return "", false
 		}
@@ -140,8 +141,8 @@ func (a *Authenticator) authenticate(r *http.Request) (string, bool) {
 		if name, matched := a.matchBasic(username, password); matched {
 			return name, true
 		}
-	case kindBearer:
-		if !strings.EqualFold(scheme, kindBearer) {
+	case TypeBearer:
+		if !strings.EqualFold(scheme, TypeBearer) {
 			a.logFailure(r, "malformed")
 			return "", false
 		}
@@ -230,7 +231,7 @@ func (a *Authenticator) matchToken(token string) bool {
 // failure itself is logged by authenticate with a fixed reason word only.
 func (a *Authenticator) reject(w http.ResponseWriter) {
 	challenge := "Basic"
-	if a.kind == kindBearer {
+	if a.kind == TypeBearer {
 		challenge = "Bearer"
 	}
 	w.Header().Set("WWW-Authenticate", challenge+` realm="`+challengeRealm+`"`)

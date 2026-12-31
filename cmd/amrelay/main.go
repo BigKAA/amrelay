@@ -183,8 +183,8 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	// auth only and presents no client certificate. A bearer-only facade or
 	// an mTLS API rejects that provider before the relay can do its job, and
 	// the operator must see it at start, not as a mysterious 401 later.
-	if cfg.Mode == "fork" {
-		if cfg.API.Auth.Type == "bearer" {
+	if cfg.Mode == state.ModeFork {
+		if cfg.API.Auth.Type == auth.TypeBearer {
 			logger.Warn("the fork's Prometheus provider can only authenticate with basic auth; the facade will reject it with 401")
 		}
 		if cfg.API.TLS.ClientCAFile != "" {
