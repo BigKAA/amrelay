@@ -230,6 +230,66 @@ func TestOnAcquiredRunsBeforeFirstPoll(t *testing.T) {
 	}
 }
 
+func TestReconcileTriggerSurvivesFailedFirstSessionPoll(t *testing.T) {
+	// The wiring hands the reconciler's Trigger to OnAcquired, so the flag is
+	// set before the first poll of the session. That first poll can fail
+	// (every URL down), and the step runs only on a successful poll (FR-R1):
+	// the trigger must survive the failed poll and be consumed by the next
+	// successful one, not silently swallowed. The stub script makes poll 1 of
+	// the session the failing one by construction: it is the first request
+	// the stub serves.
+	stub := newStubAM(t)
+	stub.setScript(
+		scriptStep{code: 500}, // poll 1 of the session: every URL down
+		scriptStep{alerts: []alertmanager.Alert{mkAlert("fp-1")}}, // poll 2: success
+	)
+
+	var mu sync.Mutex
+	triggered := false
+	consumed := 0
+	p, _, _, stop := coordinatedPoller(t, testConfig(state.ModeClassic, 2, testTarget("billing", 20*time.Millisecond, stub.url())), func(o *Options) {
+		// The wiring's trigger: set before the first poll, consumed by the
+		// reconciliation step of a successful poll.
+		o.OnAcquired = func(string) {
+			mu.Lock()
+			triggered = true
+			mu.Unlock()
+		}
+		o.Reconcile = func(context.Context, string, func() map[string]struct{}, func([]state.Event)) {
+			mu.Lock()
+			defer mu.Unlock()
+			if triggered {
+				triggered = false
+				consumed++
+			}
+		}
+	})
+	defer stop()
+
+	p.Acquired("billing")
+
+	// The step must run exactly once, on the first successful poll.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		consumedNow, triggeredNow := consumed, triggered
+		mu.Unlock()
+		if consumedNow >= 1 {
+			if consumedNow != 1 {
+				t.Fatalf("the trigger was consumed %d times, want exactly 1", consumedNow)
+			}
+			if triggeredNow {
+				t.Error("the trigger flag survived the first successful poll")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the reconciliation step never consumed the trigger: a failed first poll must not swallow it, and the next successful poll must run the step")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestReconcileHookRunsAfterOnAcquired(t *testing.T) {
 	stub := newStubAM(t)
 	stub.setAlerts(mkAlert("fp-1"))
@@ -531,7 +591,8 @@ func TestStandaloneLostIsNoOp(t *testing.T) {
 	}
 }
 
-func TestOwnsUnknownTargetIsFalse(t *testing.T) {	stub := newStubAM(t)
+func TestOwnsUnknownTargetIsFalse(t *testing.T) {
+	stub := newStubAM(t)
 	for _, coordinated := range []bool{false, true} {
 		t.Run(map[bool]string{false: "standalone", true: "coordinated"}[coordinated], func(t *testing.T) {
 			p, err := New(Options{Config: testConfig(state.ModeClassic, 2, testTarget("billing", time.Minute, stub.url())), Coordinated: coordinated})
