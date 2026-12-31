@@ -7,12 +7,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -886,6 +888,50 @@ func TestAlertsTLS(t *testing.T) {
 			t.Fatalf("err = %v, want a server name mismatch error", err)
 		}
 	})
+}
+
+// TestIsConnectErrorClassifiesTLSAlert pins the classification of a TLS
+// alert received during the handshake: the peer rejected the connection
+// before any request was written, so the error is connect-shaped and a
+// write may be replayed on the next URL. crypto/tls reports a received
+// alert as an OpError with the "remote error" operation (the alert type
+// itself is unexported), and a QUIC transport as tls.AlertError; both
+// shapes are pinned here. A bare EOF stays out on purpose: it can also
+// mean a reused connection died after a request was sent.
+func TestIsConnectErrorClassifiesTLSAlert(t *testing.T) {
+	// 40 = handshake_failure, a typical server alert during a rejected
+	// handshake.
+	alert := tls.AlertError(40)
+	if !isConnectError(alert) {
+		t.Errorf("bare %v is not classified as connect-shaped", alert)
+	}
+	wrapped := &url.Error{Op: "Post", URL: "https://am.example:9093/api/v2/silences", Err: alert}
+	if !isConnectError(wrapped) {
+		t.Errorf("wrapped %v is not classified as connect-shaped", wrapped)
+	}
+
+	// The shape the HTTP client really surfaces for a server alert during
+	// the handshake ("remote error" OpError wrapping the alert text).
+	remoteErr := &url.Error{
+		Op:  "Post",
+		URL: "https://am.example:9093/api/v2/silences",
+		Err: &net.OpError{Op: "remote error", Err: errors.New("tls: certificate required")},
+	}
+	if !isConnectError(remoteErr) {
+		t.Errorf("the remote error OpError shape is not classified as connect-shaped: %v", remoteErr)
+	}
+	// A remote error shape must not swallow non-TLS operations.
+	opShaped := &net.OpError{Op: "read", Err: errors.New("connection reset")}
+	if isConnectError(opShaped) {
+		t.Errorf("%v is not connect-shaped", opShaped)
+	}
+
+	if isConnectError(io.EOF) {
+		t.Error("io.EOF must not be classified as connect-shaped: a reused connection can die after a write")
+	}
+	if isConnectError(io.ErrUnexpectedEOF) {
+		t.Error("io.ErrUnexpectedEOF must not be classified as connect-shaped: a reused connection can die after a write")
+	}
 }
 
 // TestNewRejectsInvalidOptions walks every rejected Options shape. Error

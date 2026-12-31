@@ -8,6 +8,7 @@ package alertmanager
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -375,6 +376,43 @@ func TestWrite5xxIsNotReplayedOnNextURL(t *testing.T) {
 	}
 	if got := second.count(http.MethodPost); got != 0 {
 		t.Errorf("second URL saw %d POST requests, want 0", got)
+	}
+}
+
+// TestPOSTFailsOverAfterTLSAlert pins that a write whose TLS handshake is
+// answered with a server alert is replayed on the next URL: the peer
+// rejected the connection before the request was written, so a replay
+// cannot duplicate the silence. The server requires a client certificate
+// and the client presents none (verification of the server certificate is
+// left on), so the handshake ends with a server alert on every attempt.
+func TestPOSTFailsOverAfterTLSAlert(t *testing.T) {
+	rejecting := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"silenceID":"never-reached"}`))
+	}))
+	rejecting.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ClientAuth: tls.RequireAndVerifyClientCert,
+	}
+	rejecting.StartTLS()
+	t.Cleanup(rejecting.Close)
+
+	healthy := newSilenceStub(t, okAnswer(`{"silenceID":"s2"}`))
+	client := mustClient(t, Options{
+		URLs:    []string{rejecting.URL, healthy.url()},
+		Timeout: 5 * time.Second,
+		CAFile:  writeCertPEM(t, rejecting),
+	})
+
+	id, err := client.CreateSilence(context.Background(), samplePost())
+	if err != nil {
+		t.Fatalf("CreateSilence past a TLS alert must fail over to the next url: %v", err)
+	}
+	if id != "s2" {
+		t.Errorf("silenceID = %q, want s2 from the second url", id)
+	}
+	if got := healthy.count(http.MethodPost); got != 1 {
+		t.Errorf("second URL POST requests = %d, want 1", got)
 	}
 }
 

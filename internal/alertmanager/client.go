@@ -424,15 +424,27 @@ func failOver(method string, err error) bool {
 
 // isConnectError reports whether err means the request never reached a
 // server: a failed dial (connection refused, DNS resolution) or a failed
-// TLS handshake (certificate errors, protocol mismatches). Go wraps both
-// shapes in url.Error, so the check unwraps.
+// TLS handshake (certificate errors, protocol mismatches, and a server
+// alert during the handshake such as handshake_failure or bad_certificate -
+// the peer rejected the connection before any request was written). Go
+// wraps these shapes in url.Error, so the check unwraps. A server alert is
+// reported two ways: crypto/tls wraps a received alert in an OpError with
+// the "remote error" operation, and a QUIC transport returns an error
+// wrapping tls.AlertError; both are matched. A bare EOF or unexpected EOF
+// is deliberately NOT connect-shaped: it can also mean a reused connection
+// died after the request was sent, and replaying such a write could apply
+// it twice.
 func isConnectError(err error) bool {
 	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
+	if errors.As(err, &opErr) && (opErr.Op == "dial" || opErr.Op == "remote error") {
 		return true
 	}
 	var recordErr *tls.RecordHeaderError
 	if errors.As(err, &recordErr) {
+		return true
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
 		return true
 	}
 	var unknownAuthority x509.UnknownAuthorityError

@@ -168,9 +168,14 @@ func (c *Client) Silences(ctx context.Context) ([]Silence, error) {
 	return silences, nil
 }
 
-// GetSilence fetches one silence (GET /api/v2/silence/{id}). A 404 from
-// Alertmanager is reported as ErrNotFound, wrapped or bare: the id names a
-// resource, and not-found is a definitive answer about it, not an outage.
+// GetSilence fetches one silence (GET /api/v2/silence/{id}). The read
+// follows the failover policy of single-request GETs: after ANY error it
+// tries the next URL, so a 404 from one member is not a terminal answer -
+// a later member may still answer 200. ErrNotFound is returned only when
+// no URL answered successfully and the last failure was a 404; on an HA
+// cluster all members share the silence state, so all-404 means the
+// silence is absent. Any other all-down outcome returns the policy's
+// ErrAllDown wrapping.
 func (c *Client) GetSilence(ctx context.Context, id string) (*Silence, error) {
 	if !ValidSilenceID(id) {
 		return nil, errInvalidSilenceID
