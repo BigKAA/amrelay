@@ -608,6 +608,13 @@ func (w *targetWorker) runSession(runCtx context.Context, p *Poller) bool {
 	owned := w.owned
 	w.mu.Unlock()
 	if !owned {
+		// The loss arrived before the session registered: clear the handle
+		// under the same mutex that published it (the field promises nil when
+		// no session runs), release the context, and report the consumed
+		// grant so the caller does not log or clear for it.
+		w.mu.Lock()
+		w.sessionCancel = nil
+		w.mu.Unlock()
 		cancel()
 		return false
 	}

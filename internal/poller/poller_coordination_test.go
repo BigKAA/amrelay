@@ -383,6 +383,118 @@ func TestLostThenQuickAcquiredRestartsSession(t *testing.T) {
 	}
 }
 
+func TestGrantLostBeforeRunLeavesNoTrace(t *testing.T) {
+	// A grant that is lost before the target goroutine ever observed it must
+	// leave no trace: no poll, no loss log, no unowned snapshot write beyond
+	// the initial one - and the next grant must still start a session.
+	stub := newStubAM(t)
+	stub.setAlerts(mkAlert("fp-1"))
+	logs := &captureHandler{}
+	target := testTarget("billing", time.Minute, stub.url())
+	p, err := New(Options{
+		Config:      testConfig(state.ModeClassic, 2, target),
+		Registry:    prometheus.NewPedanticRegistry(),
+		Logger:      slog.New(logs),
+		Coordinated: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p.Acquired("billing")
+	p.Lost("billing")
+
+	stop := runPoller(t, p)
+	defer stop()
+
+	// Give the goroutine time to start and - if it mishandled the consumed
+	// grant - to run a session; nothing may reach Alertmanager.
+	time.Sleep(100 * time.Millisecond)
+	if n := stub.requests(); n != 0 {
+		t.Fatalf("the stub served %d requests, want 0", n)
+	}
+	if logs.has(slog.LevelWarn, "ownership lost; target state cleared") {
+		t.Error("a grant consumed before the goroutine saw it must not log the loss")
+	}
+	if p.Owns("billing") {
+		t.Error("Owns(billing) = true after the consumed grant")
+	}
+	s := findStatus(t, p, "billing")
+	if s.Owned || !s.LastPoll.IsZero() {
+		t.Fatalf("status = %+v, want the untouched unowned snapshot", s)
+	}
+
+	// The next grant starts a normal session.
+	p.Acquired("billing")
+	waitStatus(t, p, "billing", func(s Status) bool { return s.Owned && s.Firing == 1 })
+}
+
+func TestLostBetweenOwnershipReadAndRegistration(t *testing.T) {
+	// The grant and the loss land while the target goroutine sits parked
+	// between its ownership read and the session registration: the wake
+	// channel of the grant is closed while the goroutine waits on it, but
+	// owned is false again by the time runSession re-reads the flag. The
+	// session must exit through the early-return branch: no poll, no loss
+	// log, the session handle cleared - and the next grant must still work.
+	stub := newStubAM(t)
+	stub.setAlerts(mkAlert("fp-1"))
+	logs := &captureHandler{}
+	target := testTarget("billing", time.Minute, stub.url())
+	p, err := New(Options{
+		Config:      testConfig(state.ModeClassic, 2, target),
+		Registry:    prometheus.NewPedanticRegistry(),
+		Logger:      slog.New(logs),
+		Coordinated: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	stop := runPoller(t, p)
+	defer stop()
+
+	// Let the goroutine park on its first unowned wait.
+	time.Sleep(100 * time.Millisecond)
+
+	w, ok := p.worker("billing")
+	if !ok {
+		t.Fatal("worker billing not found")
+	}
+	// Replay the interleaving atomically: the grant replaces the wake channel
+	// the goroutine is parked on (and flips owned true), the loss flips it
+	// back, and only then the captured channel is closed to wake the
+	// goroutine into exactly that window.
+	w.mu.Lock()
+	w.owned = true
+	wake := w.wake
+	w.wake = make(chan struct{})
+	w.owned = false
+	w.mu.Unlock()
+	close(wake)
+
+	// The goroutine registers the session handle, sees owned=false and exits
+	// through the early-return branch.
+	time.Sleep(100 * time.Millisecond)
+	if n := stub.requests(); n != 0 {
+		t.Fatalf("the stub served %d requests, want 0", n)
+	}
+	if logs.has(slog.LevelWarn, "ownership lost; target state cleared") {
+		t.Error("a grant consumed before the registration must not log the loss")
+	}
+	w.mu.Lock()
+	handle := w.sessionCancel
+	w.mu.Unlock()
+	if handle != nil {
+		t.Error("sessionCancel is set after the early exit, want nil")
+	}
+	if p.Owns("billing") {
+		t.Error("Owns(billing) = true after the consumed grant")
+	}
+
+	// The next real grant starts a normal session.
+	p.Acquired("billing")
+	waitStatus(t, p, "billing", func(s Status) bool { return s.Owned && s.Firing == 1 })
+}
+
 func TestOwnsUnknownTargetIsFalse(t *testing.T) {
 	stub := newStubAM(t)
 	for _, coordinated := range []bool{false, true} {
