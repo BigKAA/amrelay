@@ -89,6 +89,8 @@ func TestLogDeletedRecordAndDefaults(t *testing.T) {
 }
 
 func TestFormatMatchers(t *testing.T) {
+	isEqualTrue := true
+	isEqualFalse := false
 	tests := []struct {
 		name     string
 		matchers []alertmanager.Matcher
@@ -96,6 +98,8 @@ func TestFormatMatchers(t *testing.T) {
 	}{
 		{name: "nil", matchers: nil, want: ""},
 		{name: "one equality", matchers: []alertmanager.Matcher{{Name: "alertname", Value: "DiskFull"}}, want: "alertname=DiskFull"},
+		{name: "equality with isEqual true", matchers: []alertmanager.Matcher{{Name: "alertname", Value: "DiskFull", IsEqual: &isEqualTrue}}, want: "alertname=DiskFull"},
+		{name: "not equal", matchers: []alertmanager.Matcher{{Name: "env", Value: "staging", IsEqual: &isEqualFalse}}, want: "env!=staging"},
 		{
 			name: "regex marker",
 			matchers: []alertmanager.Matcher{
@@ -103,6 +107,14 @@ func TestFormatMatchers(t *testing.T) {
 				{Name: "team", Value: "ops"},
 			},
 			want: "alertname=~Disk.*, team=ops",
+		},
+		{
+			name: "not regex marker",
+			matchers: []alertmanager.Matcher{
+				{Name: "alertname", Value: "Disk.*", IsRegex: true, IsEqual: &isEqualFalse},
+				{Name: "team", Value: "ops", IsEqual: &isEqualTrue},
+			},
+			want: "alertname!~Disk.*, team=ops",
 		},
 	}
 	for _, tt := range tests {

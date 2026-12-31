@@ -34,11 +34,18 @@ const maxUpstreamMessageChars = 500
 var ErrNotFound = errors.New("alertmanager: silence not found")
 
 // Matcher is one silence matcher: label name, value and whether the value is
-// a regular expression. Alertmanager ANDs the matchers of a silence.
+// a regular expression. Alertmanager ANDs the matchers of a silence. IsEqual
+// mirrors Alertmanager's isEqual boolean (false for a name!=value matcher);
+// nil when it was absent, so matchers built on the amrelay side carry it
+// nowhere and a request body cannot smuggle it in (the strict request decode
+// uses a dedicated shape without this field).
 type Matcher struct {
 	Name    string `json:"name"`
 	Value   string `json:"value"`
 	IsRegex bool   `json:"isRegex"`
+	// IsEqual is decoded from Alertmanager's answers only; omitempty on the
+	// nil pointer keeps it out of request bodies amrelay builds.
+	IsEqual *bool `json:"isEqual,omitempty"`
 }
 
 // PostSilence is the payload of POST /api/v2/silences.

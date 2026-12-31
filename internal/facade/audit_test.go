@@ -180,6 +180,32 @@ func TestFacadeDeleteAuditedWithPrefetch(t *testing.T) {
 	}
 }
 
+// TestFacadeDeleteAuditedWithNotEqualMatchers pins that a prefetched silence
+// carrying Alertmanager's isEqual false is audited with the != operator, the
+// notation the record was written with.
+func TestFacadeDeleteAuditedWithNotEqualMatchers(t *testing.T) {
+	hs := newAuditHarness(t)
+	hs.am.setScript(func(r *http.Request, _ []byte) (int, string) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v2/silence/"):
+			return http.StatusOK, `{"id":"sil-neq","matchers":[{"name":"env","value":"staging","isEqual":false},{"name":"team","value":"ops","isRegex":true}],"createdBy":"oncall","comment":"c"}`
+		case r.Method == http.MethodDelete:
+			return http.StatusOK, `{}`
+		default:
+			return http.StatusOK, `{}`
+		}
+	})
+
+	code, _, _ := call(t, hs.url, http.MethodDelete, "/am/billing/api/v2/silence/sil-neq", "", nil)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	record := decodeLastAudit(t, hs.logs.String())
+	if record["matchers"] != "env!=staging, team=~ops" {
+		t.Errorf("matchers = %v, want the not-equal and not-regex notation", record["matchers"])
+	}
+}
+
 func TestFacadeDeleteAlreadyAbsentAudited(t *testing.T) {
 	hs := newAuditHarness(t)
 	hs.am.setScript(func(*http.Request, []byte) (int, string) {

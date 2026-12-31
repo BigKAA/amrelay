@@ -79,10 +79,13 @@ func Log(logger *slog.Logger, e Entry) {
 	)
 }
 
-// FormatMatchers renders matchers as one string of name=value pairs joined
-// with ", ", with "=~" for regular expression matchers, in the order given.
-// It is the same notation the Alertmanager filter syntax uses, so the audit
-// record can be pasted back into an API call.
+// FormatMatchers renders matchers as one string of name operator value pairs
+// joined with ", ", in the order given, with Alertmanager's operators: "="
+// and "=~" by default, and the negated "!=" and "!~" when the matcher
+// carried isEqual false (Alertmanager's own answers set it; a request
+// matcher without isEqual renders as an equality). It is the same notation
+// the Alertmanager filter syntax uses, so the audit record can be pasted
+// back into an API call.
 func FormatMatchers(matchers []alertmanager.Matcher) string {
 	if len(matchers) == 0 {
 		return ""
@@ -92,6 +95,13 @@ func FormatMatchers(matchers []alertmanager.Matcher) string {
 		operator := "="
 		if m.IsRegex {
 			operator = "=~"
+		}
+		if m.IsEqual != nil && !*m.IsEqual {
+			if m.IsRegex {
+				operator = "!~"
+			} else {
+				operator = "!="
+			}
 		}
 		parts = append(parts, m.Name+operator+m.Value)
 	}

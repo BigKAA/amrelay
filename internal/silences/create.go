@@ -38,16 +38,38 @@ const bodyReadTimeout = 30 * time.Second
 // parallel test runs and restore it afterwards.
 var bodyReadDeadline = func() time.Time { return time.Now().Add(bodyReadTimeout) }
 
+// requestMatcher is the strict shape of a caller-supplied matcher in a
+// create request: name, value, isRegex - and deliberately NO isEqual. The
+// silence API builds equality or regex matchers only; isEqual belongs to
+// Alertmanager's own silence objects (its answers), not to requests, so a
+// body carrying it is rejected as an unknown field by the strict decode.
+type requestMatcher struct {
+	Name    string `json:"name"`
+	Value   string `json:"value"`
+	IsRegex bool   `json:"isRegex"`
+}
+
 // createRequest is the body of POST /api/v1/silences. Exactly one term
 // (duration or endsAt) and exactly one selector (fingerprint or matchers).
 type createRequest struct {
-	Target      string                 `json:"target"`
-	Comment     string                 `json:"comment"`
-	CreatedBy   string                 `json:"createdBy"`
-	Duration    string                 `json:"duration"`
-	EndsAt      time.Time              `json:"endsAt"`
-	Fingerprint string                 `json:"fingerprint"`
-	Matchers    []alertmanager.Matcher `json:"matchers"`
+	Target      string           `json:"target"`
+	Comment     string           `json:"comment"`
+	CreatedBy   string           `json:"createdBy"`
+	Duration    string           `json:"duration"`
+	EndsAt      time.Time        `json:"endsAt"`
+	Fingerprint string           `json:"fingerprint"`
+	Matchers    []requestMatcher `json:"matchers"`
+}
+
+// alertMatchers converts the strict request shape into the shared matcher
+// shape with IsEqual nil, which keeps isEqual out of the POST body amrelay
+// builds for Alertmanager.
+func alertMatchers(request []requestMatcher) []alertmanager.Matcher {
+	out := make([]alertmanager.Matcher, 0, len(request))
+	for _, m := range request {
+		out = append(out, alertmanager.Matcher{Name: m.Name, Value: m.Value, IsRegex: m.IsRegex})
+	}
+	return out
 }
 
 // createResult is the data block of a successful create.
@@ -192,7 +214,7 @@ func (h *Handler) resolveSelector(target string, req createRequest, alerts []ale
 				return nil, &selectorError{text: "every matcher needs a non-empty name"}
 			}
 		}
-		return req.Matchers, nil
+		return alertMatchers(req.Matchers), nil
 	}
 	return h.matchersForFingerprint(target, req.Fingerprint, alerts)
 }

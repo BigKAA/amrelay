@@ -59,6 +59,52 @@ func silencedTwins(t *testing.T) (*harness, string) {
 	return hs, relayed
 }
 
+// TestSilenceCreateRejectsIsEqual pins the strict request contract: isEqual
+// belongs to Alertmanager's silence objects, not to a create request, so a
+// body carrying it answers bad_data as an unknown field.
+func TestSilenceCreateRejectsIsEqual(t *testing.T) {
+	hs := newHarnessWithTargets(t, nil)
+	body := `{"target":"billing","createdBy":"ops","comment":"c","duration":"1h",` +
+		`"matchers":[{"name":"team","value":"ops","isEqual":false}]}`
+	code, _, resp := getJSON(t, hs.h, http.MethodPost, "/api/v1/silences", body)
+	if code != http.StatusBadRequest || resp["errorType"] != errTypeBadData {
+		t.Fatalf("isEqual in request = (%d, %v), want 400 %q", code, resp["errorType"], errTypeBadData)
+	}
+	// Nothing reached Alertmanager.
+	if sent := hs.am.requests(http.MethodPost, "/api/v2/silences"); len(sent) != 0 {
+		t.Errorf("the rejected request reached Alertmanager %d times, want 0", len(sent))
+	}
+}
+
+// TestSilenceCreateMatchersCarryNoIsEqual pins that the POST body amrelay
+// builds for Alertmanager carries no isEqual field even though the shared
+// Matcher shape can hold it.
+func TestSilenceCreateMatchersCarryNoIsEqual(t *testing.T) {
+	hs := newHarnessWithTargets(t, nil)
+	hs.start(t)
+	hs.waitState(t, "billing", targetStateActive)
+	hs.am.setScript(func(*http.Request, []byte) (int, string) {
+		return http.StatusOK, `{"silenceID":"sil-neq"}`
+	})
+
+	body := `{"target":"billing","createdBy":"ops","comment":"c","duration":"1h",` +
+		`"matchers":[{"name":"team","value":"ops","isRegex":true}]}`
+	code, _, _ := getJSON(t, hs.h, http.MethodPost, "/api/v1/silences", body)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	sent := hs.am.requests(http.MethodPost, "/api/v2/silences")
+	if len(sent) != 1 {
+		t.Fatalf("upstream POSTs = %d, want 1", len(sent))
+	}
+	if strings.Contains(sent[0].body, "isEqual") {
+		t.Errorf("upstream body %q carries isEqual", sent[0].body)
+	}
+	if !strings.Contains(sent[0].body, `"isRegex":true`) {
+		t.Errorf("upstream body %q misses isRegex true", sent[0].body)
+	}
+}
+
 // TestSilenceCreateSlowBodyReadDeadline pins that a client which sends the
 // headers of a create request and then stalls is answered 400 within the
 // body read deadline instead of holding the handler goroutine forever.
