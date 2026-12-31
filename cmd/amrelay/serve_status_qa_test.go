@@ -72,7 +72,12 @@ func TestServeStatusEndpointsAnswerWhileTargetPollHangs(t *testing.T) {
 
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
+	// hungEntries counts the polls that reached the hanging Alertmanager; the
+	// blocked target is its only client, so a second entry means the first
+	// request returned and the poller retried.
+	var hungEntries atomic.Int64
 	hang := httptestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		hungEntries.Add(1)
 		select {
 		case <-release:
 		case <-r.Context().Done():
@@ -115,7 +120,16 @@ telemetry:
 	// The healthy target polled successfully; the blocked target sits inside
 	// its first poll of the hanging Alertmanager.
 	waitMetricSample(t, telemetryURL+"/metrics", `amrelay_up{target="healthy"}`, func(v float64) bool { return v == 1 })
-	time.Sleep(200 * time.Millisecond) // let the blocked poll enter its request
+	// Wait until the blocked poll is parked inside the hanging handler: a
+	// fixed sleep could leave the request still on its way, and the status
+	// fetches below would pass vacuously with no poll in flight.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && hungEntries.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hungEntries.Load() == 0 {
+		t.Fatal("the blocked target's poll never entered the hanging handler")
+	}
 
 	// The targets endpoint answers with the last poll data of the healthy
 	// target while the blocked target's poll is still in flight.
@@ -203,6 +217,14 @@ telemetry:
 	}
 	if buildData.GoVersion != runtime.Version() {
 		t.Errorf("goVersion = %q, want runtime.Version()", buildData.GoVersion)
+	}
+
+	// The fetches were served while the blocked poll was still parked: with
+	// the 20ms poll interval a returned request would have re-entered the
+	// hanging handler, so a second entry means the endpoints outlasted the
+	// poll instead of answering alongside it.
+	if got := hungEntries.Load(); got != 1 {
+		t.Fatalf("hanging handler recorded %d entries after the status fetches, want 1: the first poll never returned", got)
 	}
 
 	cancel()
