@@ -25,6 +25,23 @@
 // the target to the step afterwards, inline in the same goroutine (FR-R1);
 // see the Options comment for the ordering contract.
 //
+// Ownership: under a coordinator (Options.Coordinated) every target starts
+// NOT owned and its goroutine waits. Acquired starts one ownership session:
+// the tracker and the loop bookkeeping are reset, the snapshots are
+// cleared, an owned pre-poll status is published, the OnAcquired hook runs
+// inline (the reconciliation trigger of FR-R1), and the loop polls
+// immediately and then on every tick, bound to a per-session context
+// derived from the run context. Lost cancels the session: an in-flight
+// poll returns at once and records nothing - no metrics, no tracker call,
+// no snapshot. A session that ends while the run context is alive is a
+// loss (FR-H5): the goroutine logs it, sets amrelay_up to 0, resets the
+// tracker and publishes the unowned snapshot (Owned false, URLs unknown),
+// then waits for the next Acquired. Events already handed to Events are
+// never withdrawn: no resolved events on a loss, the reconciliation of the
+// new owner closes what resolved during the handover. Shutdown cancels the
+// run context and ends every goroutine without a loss record, exactly like
+// the standalone mode.
+//
 // FR-T3 guarantee: when every URL of a target is unreachable, the client
 // reports ErrAllDown and the poller does not touch the tracker and emits no
 // events. The alert state freezes until at least one URL answers again, so a
@@ -90,34 +107,61 @@ type Options struct {
 	Reconcile func(ctx context.Context, target string, tracked func() map[string]struct{}, emit func([]state.Event))
 	// Now is the clock used for poll times; nil means time.Now. For tests.
 	Now func() time.Time
+	// Coordinated puts the poller under a replica coordinator: every
+	// target starts NOT owned and its goroutine waits until the wiring
+	// calls Acquired for it (the coordinator's Acquired hook). Lost ends
+	// the ownership session. False, the default, keeps the standalone
+	// behavior: every target is owned from construction and polls from the
+	// first moment.
+	Coordinated bool
+	// OnAcquired is called on the target goroutine after the state reset
+	// of a new ownership session and before its first poll; the wiring
+	// hands the reconciliation Trigger here so the step runs on the first
+	// successful poll after the acquisition (FR-R1). It must return
+	// quickly. Used only when Coordinated is set. Optional.
+	OnAcquired func(target string)
 }
 
 // Poller runs one polling loop per configured target.
 type Poller struct {
-	logger    *slog.Logger
-	events    func(target string, batch []state.Event)
-	reconcile func(ctx context.Context, target string, tracked func() map[string]struct{}, emit func([]state.Event))
-	now       func() time.Time
-	metrics   *pollMetrics
-	targets   []*targetWorker
+	logger      *slog.Logger
+	events      func(target string, batch []state.Event)
+	reconcile   func(ctx context.Context, target string, tracked func() map[string]struct{}, emit func([]state.Event))
+	now         func() time.Time
+	metrics     *pollMetrics
+	targets     []*targetWorker
+	coordinated bool
 }
 
 // targetWorker is the per-target state: the client, label merger and tracker
 // it owns, the published snapshots, and the loop bookkeeping owned by its
 // goroutine.
 type targetWorker struct {
-	name     string
-	client   *alertmanager.Client
-	merger   *labels.Merger
-	tracker  *state.Tracker
-	interval time.Duration
-	refresh  time.Duration
+	name         string
+	urls         []string
+	client       *alertmanager.Client
+	merger       *labels.Merger
+	lookupMerger func() *labels.Merger // fresh merger per concurrent lookup; see LookupAlerts
+	tracker      *state.Tracker
+	interval     time.Duration
+	refresh      time.Duration
+	onAcquired   func(target string)
 
 	snapshot atomic.Pointer[Status]
 	// alerts is the published alert snapshot: the present alerts after the
 	// last successful poll, with final labels and source fields. It is
 	// replaced wholesale, never mutated, and empty before the first success.
 	alerts atomic.Pointer[[]alertmanager.Alert]
+
+	// mu guards the ownership flags shared with the coordinator goroutines
+	// (Acquired, Lost, Owns); the values below are never touched by the
+	// target goroutine's polling work. owned starts false under a
+	// coordinator and true in standalone mode.
+	mu            sync.Mutex
+	owned         bool
+	wake          chan struct{}          // closed by the next ownership grant; always replaced open under mu
+	sessionCancel context.CancelFunc     // cancels the running ownership session; nil when none runs
+	coordinated   bool
 
 	// Everything below is owned by the target goroutine only.
 	failures    int       // consecutive polls with every URL down
@@ -156,7 +200,7 @@ func New(opts Options) (*Poller, error) {
 
 	targets := make([]*targetWorker, 0, len(cfg.Targets))
 	for i := range cfg.Targets {
-		w, err := newTargetWorker(cfg, &cfg.Targets[i], opts.UserAgent, logger)
+		w, err := newTargetWorker(cfg, &cfg.Targets[i], opts.UserAgent, logger, opts.Coordinated, opts.OnAcquired)
 		if err != nil {
 			return nil, err
 		}
@@ -169,12 +213,13 @@ func New(opts Options) (*Poller, error) {
 	}
 
 	return &Poller{
-		logger:    logger,
-		events:    opts.Events,
-		reconcile: opts.Reconcile,
-		now:       now,
-		metrics:   metrics,
-		targets:   targets,
+		logger:      logger,
+		events:      opts.Events,
+		reconcile:   opts.Reconcile,
+		now:         now,
+		metrics:     metrics,
+		targets:     targets,
+		coordinated: opts.Coordinated,
 	}, nil
 }
 
@@ -188,8 +233,9 @@ func workerNames(targets []*targetWorker) []string {
 }
 
 // newTargetWorker builds the client, label merger and tracker of one target;
-// every error names the target.
-func newTargetWorker(cfg *config.Config, t *config.Target, userAgent string, logger *slog.Logger) (*targetWorker, error) {
+// every error names the target. coordinated and onAcquired set the ownership
+// mode of the worker (see Options.Coordinated).
+func newTargetWorker(cfg *config.Config, t *config.Target, userAgent string, logger *slog.Logger, coordinated bool, onAcquired func(target string)) (*targetWorker, error) {
 	if len(t.URLs) == 0 {
 		return nil, fmt.Errorf("poller: target %q: at least one url is required", t.Name)
 	}
@@ -215,7 +261,7 @@ func newTargetWorker(cfg *config.Config, t *config.Target, userAgent string, log
 	if err != nil {
 		return nil, fmt.Errorf("poller: target %q: %w", t.Name, err)
 	}
-	merger, err := targetLabelMerger(t, cfg.Labels, logger)
+	merger, lookupMerger, err := targetLabelMergers(t, cfg.Labels, logger)
 	if err != nil {
 		return nil, fmt.Errorf("poller: target %q: %w", t.Name, err)
 	}
@@ -225,25 +271,34 @@ func newTargetWorker(cfg *config.Config, t *config.Target, userAgent string, log
 	}
 
 	w := &targetWorker{
-		name:     t.Name,
-		client:   client,
-		merger:   merger,
-		tracker:  tracker,
-		interval: t.PollInterval.Duration,
-		refresh:  cfg.RefreshInterval.Duration,
+		name:         t.Name,
+		urls:         t.URLs,
+		client:       client,
+		merger:       merger,
+		lookupMerger: lookupMerger,
+		tracker:      tracker,
+		interval:     t.PollInterval.Duration,
+		refresh:      cfg.RefreshInterval.Duration,
+		onAcquired:   onAcquired,
+		coordinated:  coordinated,
+		// Standalone mode owns every target from construction; under a
+		// coordinator the target waits for Acquired.
+		owned: !coordinated,
+		wake:  make(chan struct{}),
 	}
-	w.snapshot.Store(initialStatus(t))
+	w.snapshot.Store(w.initialStatus(!coordinated))
 	empty := []alertmanager.Alert{}
 	w.alerts.Store(&empty)
 	return w, nil
 }
 
-// targetLabelMerger builds the label merger of one target: the global labels
-// overlaid with the target labels (the target value wins on a name
-// collision), and the conflict policy of the target. Config validation and
-// defaults normally fill the policy, but the poller must never panic on a
-// hand-built configuration, so an unknown policy is an error.
-func targetLabelMerger(t *config.Target, global map[string]string, logger *slog.Logger) (*labels.Merger, error) {
+// targetLabelMergers builds the label merger of one target plus a factory
+// for the concurrent lookups of the silence API: the global labels overlaid
+// with the target labels (the target value wins on a name collision), and
+// the conflict policy of the target. Config validation and defaults normally
+// fill the policy, but the poller must never panic on a hand-built
+// configuration, so an unknown policy is an error.
+func targetLabelMergers(t *config.Target, global map[string]string, logger *slog.Logger) (*labels.Merger, func() *labels.Merger, error) {
 	merged := make(map[string]string, len(global)+len(t.Labels))
 	maps.Copy(merged, global)
 	maps.Copy(merged, t.Labels)
@@ -251,23 +306,63 @@ func targetLabelMerger(t *config.Target, global map[string]string, logger *slog.
 	if err != nil {
 		// NewMerger errors already start with the "labels: " prefix; wrapping
 		// would show the user a doubled "labels: labels:".
-		return nil, err
+		return nil, nil, err
 	}
-	return merger, nil
+	// The lookup factory builds a fresh merger per call because a merger
+	// keeps per-label conflict bookkeeping that is not safe for concurrent
+	// use. The demoting logger turns its conflict warnings into Debug
+	// records: the owning target goroutine already reports them at Warn,
+	// and a non-owner lookup must stay quiet (see LookupAlerts). The
+	// configuration is the one the poll merger already accepted, so
+	// NewMerger cannot reject it here.
+	lookup := func() *labels.Merger {
+		m, _ := labels.NewMerger(labels.Config{Labels: merged, Conflict: t.LabelConflict}, slog.New(demoteWarnHandler{next: logger.Handler()}))
+		return m
+	}
+	return merger, lookup, nil
 }
 
-// initialStatus builds the pre-first-poll snapshot: every URL unknown, no
-// poll recorded yet.
-func initialStatus(t *config.Target) *Status {
-	s := &Status{Target: t.Name, URLs: make([]URLStatus, len(t.URLs))}
-	for i, u := range t.URLs {
+// demoteWarnHandler rewrites every Warn record into a Debug record. It wraps
+// the logger of the lookup merger only; the merger emits nothing but the
+// conflict records, so the demotion cannot hide an unrelated warning.
+type demoteWarnHandler struct {
+	next slog.Handler
+}
+
+func (h demoteWarnHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+func (h demoteWarnHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Level == slog.LevelWarn {
+		r.Level = slog.LevelDebug
+	}
+	return h.next.Handle(ctx, r)
+}
+
+func (h demoteWarnHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return demoteWarnHandler{next: h.next.WithAttrs(attrs)}
+}
+
+func (h demoteWarnHandler) WithGroup(name string) slog.Handler {
+	return demoteWarnHandler{next: h.next.WithGroup(name)}
+}
+
+// initialStatus builds the pre-poll snapshot: every URL unknown, no poll
+// recorded yet; owned says whether this replica currently owns the target.
+func (w *targetWorker) initialStatus(owned bool) *Status {
+	s := &Status{Target: w.name, Owned: owned, URLs: make([]URLStatus, len(w.urls))}
+	for i, u := range w.urls {
 		s.URLs[i] = URLStatus{URL: u, State: URLUnknown}
 	}
 	return s
 }
 
 // Run starts one goroutine per target and blocks until ctx is done and every
-// target goroutine has returned. With zero targets it just waits for ctx.
+// target goroutine has returned. With zero targets it just waits for ctx. In
+// coordinated mode every goroutine waits for its ownership grant first, so
+// Run returns promptly on shutdown also while targets are still unowned (no
+// goroutine leak).
 func (p *Poller) Run(ctx context.Context) {
 	if len(p.targets) == 0 {
 		<-ctx.Done()
@@ -278,10 +373,92 @@ func (p *Poller) Run(ctx context.Context) {
 		wg.Add(1)
 		go func(w *targetWorker) {
 			defer wg.Done()
-			w.run(ctx, p)
+			if w.coordinated {
+				w.runCoordinated(ctx, p)
+			} else {
+				w.pollLoop(ctx, p)
+			}
 		}(w)
 	}
 	wg.Wait()
+}
+
+// Acquired hands the ownership of the target to the poller (the coordinator's
+// Acquired hook): the target goroutine starts a new ownership session with a
+// full state reset and its first poll. It is safe to call from any goroutine,
+// returns at once, never blocks, and is idempotent. Unknown targets are
+// no-ops.
+func (p *Poller) Acquired(target string) {
+	w, ok := p.worker(target)
+	if !ok {
+		return
+	}
+	w.acquire()
+}
+
+// Lost revokes the ownership of the target (the coordinator's Lost hook): the
+// running ownership session is cancelled, an in-flight poll returns at once
+// and records nothing, and the target goroutine clears the state and waits
+// for the next Acquired. It is safe to call from any goroutine, returns at
+// once, never blocks, and is idempotent. Unknown targets are no-ops.
+func (p *Poller) Lost(target string) {
+	w, ok := p.worker(target)
+	if !ok {
+		return
+	}
+	w.lose()
+}
+
+// Owns reports whether this replica currently owns the target. An unknown
+// target reports false.
+func (p *Poller) Owns(target string) bool {
+	w, ok := p.worker(target)
+	if !ok {
+		return false
+	}
+	return w.Owns()
+}
+
+// acquire records the ownership grant and wakes the target goroutine. The
+// wake channel is always replaced open under mu before the snapshot is
+// closed, so repeated grants can never close an already closed channel.
+func (w *targetWorker) acquire() {
+	w.mu.Lock()
+	if w.owned {
+		w.mu.Unlock()
+		return // idempotent
+	}
+	w.owned = true
+	wake := w.wake
+	w.wake = make(chan struct{})
+	w.mu.Unlock()
+	close(wake)
+}
+
+// lose records the ownership revocation and cancels the running ownership
+// session, so an in-flight poll returns at once and records nothing. When no
+// session runs (the grant has not been picked up yet, or the goroutine is
+// between sessions) there is nothing to cancel: the goroutine observes
+// owned=false on its next pass.
+func (w *targetWorker) lose() {
+	w.mu.Lock()
+	if !w.owned {
+		w.mu.Unlock()
+		return // idempotent
+	}
+	w.owned = false
+	cancel := w.sessionCancel
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Owns reads the ownership flag; safe from any goroutine.
+func (w *targetWorker) Owns() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.owned
 }
 
 // Statuses returns a copy of the status snapshot of every target, sorted by
@@ -327,6 +504,40 @@ func (p *Poller) Client(target string) (*alertmanager.Client, bool) {
 	return w.client, true
 }
 
+// LookupAlerts answers the alerts question for the silence API from the
+// role this replica currently has for the target. The owner reports its
+// published snapshot without I/O. A replica that does not own the target
+// (not owned yet, or lost) fetches fresh from Alertmanager with the REQUEST
+// context, so the caller's disconnect and the body deadlines apply, and
+// applies the configured labels through a merger built for this call: the
+// target goroutine's merger keeps per-label conflict bookkeeping that is
+// not safe for concurrent use, and on this path conflicts are logged at
+// Debug because the owner already reports them at Warn. The result carries
+// the snapshot shape: final labels, the source fields, sorted by relayed
+// fingerprint. An error comes back only when every URL of the target is
+// unreachable (the handler maps it to an upstream answer); an unknown
+// target reports false with no error. The lookup never touches the tracker
+// or the published snapshots.
+func (p *Poller) LookupAlerts(ctx context.Context, target string) ([]alertmanager.Alert, bool, error) {
+	w, ok := p.worker(target)
+	if !ok {
+		return nil, false, nil
+	}
+	if w.Owns() {
+		return *w.alerts.Load(), true, nil
+	}
+	result, err := w.client.Alerts(ctx)
+	if err != nil {
+		return nil, true, err
+	}
+	alerts := result.Alerts
+	if m := w.lookupMerger(); m.Configured() {
+		alerts = m.ApplyBatch(w.name, alerts)
+	}
+	sort.Slice(alerts, func(i, j int) bool { return alerts[i].Fingerprint < alerts[j].Fingerprint })
+	return alerts, true, nil
+}
+
 // worker finds the target worker by name.
 func (p *Poller) worker(target string) (*targetWorker, bool) {
 	for _, w := range p.targets {
@@ -337,8 +548,114 @@ func (p *Poller) worker(target string) (*targetWorker, bool) {
 	return nil, false
 }
 
-// run polls immediately and then on every interval tick until ctx is done.
-func (w *targetWorker) run(ctx context.Context, p *Poller) {
+// runCoordinated serves one target under a coordinator: wait for the
+// ownership grant, run one session per ownership span, and clear the state
+// after every loss. Shutdown (the run context done) ends the loop without a
+// loss record and without a goroutine leak, also while the target is still
+// unowned.
+func (w *targetWorker) runCoordinated(ctx context.Context, p *Poller) {
+	for ctx.Err() == nil {
+		w.mu.Lock()
+		owned := w.owned
+		wake := w.wake
+		w.mu.Unlock()
+
+		if !owned {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wake:
+				// The grant may already be gone (a quick Lost after
+				// Acquired): the loop re-reads the flag.
+			}
+		}
+
+		if !w.runSession(ctx, p) {
+			// The loss arrived before the session registered: the owned span
+			// never touched any state, so there is nothing to log or clear.
+			continue
+		}
+		if ctx.Err() != nil {
+			// The session ended because the process stops: no reset, no
+			// loss log, exactly like the standalone shutdown.
+			return
+		}
+		// A session that ends while the run context is alive is a loss
+		// (FR-H5): clear the state and wait for the next grant.
+		w.clearAfterLoss(p)
+	}
+}
+
+// runSession runs one ownership session: it registers the per-session
+// context first (so a Lost that arrives from now on cancels it), then resets
+// the state, publishes the owned pre-poll snapshot, calls OnAcquired, and
+// polls until the session context is cancelled. It reports whether a session
+// actually ran: a loss that arrives between the ownership decision and the
+// registration ends the target's owned span before any state was touched,
+// and the caller must not log or clear for it.
+func (w *targetWorker) runSession(runCtx context.Context, p *Poller) bool {
+	sessionCtx, cancel := context.WithCancel(runCtx)
+	w.mu.Lock()
+	w.sessionCancel = cancel
+	owned := w.owned
+	w.mu.Unlock()
+	if !owned {
+		cancel()
+		return false
+	}
+	defer func() {
+		w.mu.Lock()
+		w.sessionCancel = nil
+		w.mu.Unlock()
+		// Release the context resources even when the run context did the
+		// cancelling.
+		cancel()
+	}()
+
+	// Session start: everything a previous ownership produced is dropped
+	// before the first poll. The tracker is NOT thread-safe; every access
+	// stays on this goroutine.
+	w.resetSessionState()
+	w.snapshot.Store(w.initialStatus(true))
+	if w.onAcquired != nil {
+		// Runs before the first poll, so the forced reconciliation step it
+		// triggers (FR-R1) sees the fresh state of this session.
+		w.onAcquired(w.name)
+	}
+	w.pollLoop(sessionCtx, p)
+	return true
+}
+
+// clearAfterLoss drops everything the lost ownership session produced and
+// publishes the unowned state. It runs on the target goroutine right after a
+// session ended while the run context is alive (FR-H5, the state part of the
+// loss; the Lease part belongs to the coordinator).
+func (w *targetWorker) clearAfterLoss(p *Poller) {
+	p.logger.Warn("ownership lost; target state cleared", "target", w.name)
+	p.metrics.setUp(w.name, false)
+	w.resetSessionState()
+	w.snapshot.Store(w.initialStatus(false))
+}
+
+// resetSessionState drops the tracker state, the loop bookkeeping and the
+// alert snapshot of the previous ownership without emitting events: events
+// already handed out are never withdrawn, and what resolved during the
+// handover is closed by the reconciliation of the new owner.
+func (w *targetWorker) resetSessionState() {
+	w.tracker.Reset()
+	w.failures = 0
+	w.wasDown = false
+	w.lastRefresh = time.Time{}
+	w.firing, w.suppressed = 0, 0
+	empty := []alertmanager.Alert{}
+	w.alerts.Store(&empty)
+}
+
+// pollLoop polls immediately and then on every interval tick until ctx is
+// done. Standalone mode calls it with the run context; a coordinated
+// ownership session calls it with its session context, so Lost ends the loop
+// and Run ends on shutdown.
+func (w *targetWorker) pollLoop(ctx context.Context, p *Poller) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -364,8 +681,9 @@ func (w *targetWorker) poll(ctx context.Context, p *Poller) {
 	start := p.now()
 	result, err := w.client.Alerts(ctx)
 	if ctx.Err() != nil {
-		// The run context was cancelled while this poll was in flight: this
-		// is shutdown, not an outage. Record nothing - no metrics, no
+		// The context of this poll (the ownership session or, in standalone
+		// mode, the run) was cancelled while the poll was in flight: this is
+		// shutdown or a loss, not an outage. Record nothing - no metrics, no
 		// tracker call, no snapshot - so the published values stay those of
 		// the last completed poll.
 		return
@@ -395,8 +713,12 @@ func (w *targetWorker) poll(ctx context.Context, p *Poller) {
 	p.metrics.setUp(w.name, up)
 
 	status := &Status{
-		Target:       w.name,
+		Target: w.name,
+		// A poll only runs while the target is owned: standalone owns from
+		// construction, a coordinated poll is a session poll, and the loss
+		// that cancels the session never records a snapshot.
 		URLs:         urls,
+		Owned:        true,
 		Up:           up,
 		LastPoll:     start,
 		LastDuration: duration,
@@ -423,9 +745,9 @@ func (w *targetWorker) poll(ctx context.Context, p *Poller) {
 	w.snapshot.Store(status)
 
 	// The reconciliation step runs inline, on the successful branch only,
-	// while the run context is alive (shutdown must not record
-	// reconciliation work): see the Options comment for the ordering
-	// contract.
+	// while the poll context is alive (shutdown and a lost ownership must
+	// not record reconciliation work): see the Options comment for the
+	// ordering contract.
 	if err == nil && p.reconcile != nil && ctx.Err() == nil {
 		p.reconcile(ctx, w.name, w.tracker.TrackedFingerprints, func(batch []state.Event) {
 			if len(batch) == 0 || p.events == nil {

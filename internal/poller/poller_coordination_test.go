@@ -1,0 +1,478 @@
+// Tests for the poller under replica coordination (Options.Coordinated):
+// the wait for the ownership grant, the ownership session (reset, first
+// poll, OnAcquired order, reconcile hook), the loss handling (in-flight
+// poll cancelled and recorded as nothing, state cleared, unowned snapshot),
+// the quick Lost+Acquired handover, and LookupAlerts for the silence API.
+// Alertmanagers are emulated with httptest servers; no real network is
+// touched.
+package poller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/BigKAA/amrelay/internal/alertmanager"
+	"github.com/BigKAA/amrelay/internal/config"
+	"github.com/BigKAA/amrelay/internal/labels"
+	"github.com/BigKAA/amrelay/internal/state"
+)
+
+// coordinatedPoller builds a poller with Coordinated set and starts Run.
+func coordinatedPoller(t *testing.T, cfg *config.Config, mutate func(*Options)) (*Poller, *eventRecorder, *captureHandler, func()) {
+	t.Helper()
+	rec := &eventRecorder{}
+	logs := &captureHandler{}
+	opts := Options{
+		Config:      cfg,
+		Registry:    prometheus.NewPedanticRegistry(),
+		Events:      rec.callback,
+		Logger:      slog.New(logs),
+		Coordinated: true,
+	}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	p, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return p, rec, logs, runPoller(t, p)
+}
+
+// waitUnowned waits until the target snapshot is the unowned one: not owned,
+// unknown URLs, no poll recorded.
+func waitUnowned(t *testing.T, p *Poller, name string) Status {
+	t.Helper()
+	return waitStatus(t, p, name, func(s Status) bool {
+		return !s.Owned && s.LastPoll.IsZero() && !s.Up && len(s.URLs) > 0 && s.URLs[0].State == URLUnknown
+	})
+}
+
+func TestCoordinatedWaitsForAcquired(t *testing.T) {
+	stub := newStubAM(t)
+	stub.setAlerts(mkAlert("fp-1"))
+	reg := prometheus.NewPedanticRegistry()
+	target := testTarget("billing", time.Minute, stub.url())
+	p, _, _, stop := coordinatedPoller(t, testConfig(state.ModeClassic, 2, target), func(o *Options) { o.Registry = reg })
+	defer stop()
+
+	// Before the grant: no request reaches Alertmanager, the snapshot is
+	// unowned, and amrelay_up exists at 0.
+	time.Sleep(100 * time.Millisecond)
+	if n := stub.requests(); n != 0 {
+		t.Fatalf("the stub served %d requests before the grant, want 0", n)
+	}
+	s := findStatus(t, p, "billing")
+	if s.Owned {
+		t.Fatalf("status = %+v, want the unowned snapshot before the grant", s)
+	}
+	if s.Up || !s.LastPoll.IsZero() || s.LastError != "" || s.ConsecutiveFailures != 0 || s.Firing != 0 || s.Suppressed != 0 {
+		t.Fatalf("unowned status = %+v, want zero counters and no poll", s)
+	}
+	if len(s.URLs) != 1 || s.URLs[0].State != URLUnknown || s.URLs[0].URL != stub.url() {
+		t.Fatalf("unowned urls = %+v, want one unknown URL", s.URLs)
+	}
+	if v := sampleValue(t, reg, MetricUp, map[string]string{"target": "billing"}); v != 0 {
+		t.Fatalf("amrelay_up before the grant = %v, want 0", v)
+	}
+	if p.Owns("billing") {
+		t.Error("Owns(billing) = true before the grant")
+	}
+
+	p.Acquired("billing")
+	s = waitStatus(t, p, "billing", func(s Status) bool { return s.Owned && !s.LastPoll.IsZero() })
+	if !s.Up || s.Firing != 1 {
+		t.Fatalf("status after the first session poll = %+v, want up with the alert counted", s)
+	}
+	if !p.Owns("billing") {
+		t.Error("Owns(billing) = false after the grant")
+	}
+	if n := stub.requests(); n == 0 {
+		t.Error("the stub served no request after the grant")
+	}
+	if v := sampleValue(t, reg, MetricUp, map[string]string{"target": "billing"}); v != 1 {
+		t.Fatalf("amrelay_up after the first poll = %v, want 1", v)
+	}
+	if v := sampleValue(t, reg, MetricPollTotal, map[string]string{"target": "billing", "result": ResultSuccess}); v != 1 {
+		t.Fatalf("amrelay_poll_total{result=success} = %v, want 1 after the first session poll", v)
+	}
+}
+
+func TestRunReturnsPromptlyWhileWaitingForOwnership(t *testing.T) {
+	stub := newStubAM(t)
+	target := testTarget("billing", time.Minute, stub.url())
+	p, err := New(Options{Config: testConfig(state.ModeClassic, 2, target), Coordinated: true})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.Run(ctx)
+	}()
+	start := time.Now()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return within 3s while the target waited for ownership")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("Run took %s to return while waiting for ownership", elapsed)
+	}
+	if n := stub.requests(); n != 0 {
+		t.Fatalf("the stub served %d requests, want 0", n)
+	}
+}
+
+func TestOnAcquiredRunsBeforeFirstPoll(t *testing.T) {
+	// The order log records the OnAcquired call and every arrived poll
+	// request; the HTTP round trip gives the happens-before between them.
+	var mu sync.Mutex
+	var order []string
+	am := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		order = append(order, "poll")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	t.Cleanup(am.Close)
+
+	p, _, _, stop := coordinatedPoller(t, testConfig(state.ModeClassic, 2, testTarget("billing", time.Minute, am.URL)), func(o *Options) {
+		o.OnAcquired = func(target string) {
+			mu.Lock()
+			order = append(order, "acquired:"+target)
+			mu.Unlock()
+		}
+	})
+	defer stop()
+
+	p.Acquired("billing")
+	waitStatus(t, p, "billing", func(s Status) bool { return s.Owned })
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) < 2 {
+		t.Fatalf("order log = %v, want the acquired entry before the poll", order)
+	}
+	if order[0] != "acquired:billing" {
+		t.Fatalf("order log = %v, want acquired:billing first", order)
+	}
+}
+
+func TestReconcileHookRunsAfterOnAcquired(t *testing.T) {
+	stub := newStubAM(t)
+	stub.setAlerts(mkAlert("fp-1"))
+
+	var mu sync.Mutex
+	var order []string
+	p, _, _, stop := coordinatedPoller(t, testConfig(state.ModeClassic, 2, testTarget("billing", time.Minute, stub.url())), func(o *Options) {
+		o.OnAcquired = func(target string) {
+			mu.Lock()
+			order = append(order, "acquired")
+			mu.Unlock()
+		}
+		o.Reconcile = func(_ context.Context, target string, _ func() map[string]struct{}, _ func([]state.Event)) {
+			mu.Lock()
+			order = append(order, "reconcile")
+			mu.Unlock()
+		}
+	})
+	defer stop()
+
+	// While unowned nothing polls and the reconcile hook never runs.
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	n := len(order)
+	mu.Unlock()
+	if n != 0 {
+		t.Fatalf("hooks ran %v before the grant, want none", order)
+	}
+
+	p.Acquired("billing")
+	waitStatus(t, p, "billing", func(s Status) bool { return s.Owned && s.Firing == 1 })
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) < 2 || order[0] != "acquired" || order[1] != "reconcile" {
+		t.Fatalf("hook order = %v, want acquired before the first reconcile", order)
+	}
+}
+
+func TestLostDuringInFlightPollRecordsNothing(t *testing.T) {
+	var requests atomic.Int64
+	blocked := make(chan struct{}, 1)
+	release := make(chan struct{})
+	oneAlert, err := json.Marshal([]alertmanager.Alert{mkAlert("fp-1")})
+	if err != nil {
+		t.Fatalf("marshal alert: %v", err)
+	}
+	am := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			// The first poll completes normally, so the session holds real
+			// state before the loss.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(oneAlert)
+			return
+		}
+		// Every later poll blocks until the test releases it.
+		select {
+		case blocked <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(am.Close)
+
+	reg := prometheus.NewPedanticRegistry()
+	p, rec, logs, stop := coordinatedPoller(t, testConfig(state.ModeClassic, 2, testTarget("billing", 20*time.Millisecond, am.URL)), func(o *Options) {
+		o.Registry = reg
+	})
+	defer stop()
+
+	p.Acquired("billing")
+	waitStatus(t, p, "billing", func(s Status) bool { return s.Owned && s.Firing == 1 })
+	rec.waitBatches(t, 1)
+
+	// The next poll is in flight and blocked on the server.
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second poll never reached the server")
+	}
+
+	// The loss cancels the session: the in-flight poll records nothing,
+	// like a shutdown poll.
+	p.Lost("billing")
+	close(release)
+	s := waitUnowned(t, p, "billing")
+
+	if s.Owned {
+		t.Fatalf("status after the loss = %+v, want the unowned snapshot", s)
+	}
+	if s.Up || !s.LastPoll.IsZero() || s.LastError != "" || s.ConsecutiveFailures != 0 || s.Firing != 0 || s.Suppressed != 0 {
+		t.Fatalf("unowned status after the loss = %+v, want zero counters", s)
+	}
+	if alerts, ok := p.Alerts("billing"); !ok || len(alerts) != 0 {
+		t.Fatalf("alert snapshot after the loss = %+v (ok=%v), want empty", alerts, ok)
+	}
+	if p.Owns("billing") {
+		t.Error("Owns(billing) = true after the loss")
+	}
+	// The cancelled poll is neither a success nor an error: only the first
+	// poll of the session was recorded.
+	if v := sampleValue(t, reg, MetricPollTotal, map[string]string{"target": "billing", "result": ResultSuccess}); v != 1 {
+		t.Fatalf("amrelay_poll_total{result=success} = %v, want 1 (the cancelled poll recorded nothing)", v)
+	}
+	if hasSeries(t, reg, MetricPollTotal, map[string]string{"target": "billing", "result": ResultError}) {
+		t.Fatalf("amrelay_poll_total{result=%s} exists: the poll cancelled by the loss must not be recorded as an error", ResultError)
+	}
+	if v := sampleValue(t, reg, MetricUp, map[string]string{"target": "billing"}); v != 0 {
+		t.Fatalf("amrelay_up after the loss = %v, want 0", v)
+	}
+	// Events already delivered stay delivered: no resolved event on a loss.
+	if n := rec.count(); n != 1 {
+		t.Fatalf("event batches after the loss = %d, want 1 (no resolved on a loss)", n)
+	}
+	if !logs.has(slog.LevelWarn, "ownership lost; target state cleared") {
+		t.Error(`the loss must log "ownership lost; target state cleared" at Warn`)
+	}
+}
+
+func TestLostThenQuickAcquiredRestartsSession(t *testing.T) {
+	stub := newStubAM(t)
+	stub.setAlerts(mkAlert("fp-1"))
+	p, rec, logs, stop := coordinatedPoller(t, testConfig(state.ModeClassic, 2, testTarget("billing", time.Minute, stub.url())), nil)
+	defer stop()
+
+	p.Acquired("billing")
+	batches := rec.waitBatches(t, 1)
+	if len(batches[0].events) != 1 || batches[0].events[0].Status != state.StatusFiring {
+		t.Fatalf("first batch = %+v, want one firing event", batches[0].events)
+	}
+
+	// A loss followed at once by a new grant: the goroutine still starts a
+	// NEW session with a full reset, so the alert fires again as a new
+	// event instead of being silently missing.
+	p.Lost("billing")
+	p.Acquired("billing")
+
+	batches = rec.waitBatches(t, 2)
+	second := batches[1].events
+	if len(second) != 1 || second[0].Status != state.StatusFiring || second[0].Alert.Key() != "fp-1" {
+		t.Fatalf("second batch = %+v, want one firing event for fp-1 after the reset", second)
+	}
+	if !logs.has(slog.LevelWarn, "ownership lost; target state cleared") {
+		t.Error(`the loss must log "ownership lost; target state cleared" at Warn`)
+	}
+	if !p.Owns("billing") {
+		t.Error("Owns(billing) = false after the new grant")
+	}
+}
+
+func TestOwnsUnknownTargetIsFalse(t *testing.T) {
+	stub := newStubAM(t)
+	for _, coordinated := range []bool{false, true} {
+		t.Run(map[bool]string{false: "standalone", true: "coordinated"}[coordinated], func(t *testing.T) {
+			p, err := New(Options{Config: testConfig(state.ModeClassic, 2, testTarget("billing", time.Minute, stub.url())), Coordinated: coordinated})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			for _, unknown := range []string{"", "unknown", "billing "} {
+				if p.Owns(unknown) {
+					t.Errorf("Owns(%q) = true, want false for a target outside the configuration", unknown)
+				}
+			}
+		})
+	}
+}
+
+func TestLookupAlertsOwnerUsesSnapshotWithoutIO(t *testing.T) {
+	stub := newStubAM(t)
+	stub.setAlerts(mkAlert("fp-1"))
+	p, _, _, stop := coordinatedPoller(t, testConfig(state.ModeClassic, 2, testTarget("billing", time.Minute, stub.url())), nil)
+	defer stop()
+
+	// While unowned the lookup fetches from Alertmanager.
+	alerts, ok, err := p.LookupAlerts(context.Background(), "billing")
+	if err != nil || !ok {
+		t.Fatalf("LookupAlerts = %v, %v, %v; want ok without error", alerts, ok, err)
+	}
+	if n := stub.requests(); n == 0 {
+		t.Fatal("the unowned lookup never reached Alertmanager")
+	}
+
+	// The owner reports the published snapshot without touching the
+	// network.
+	p.Acquired("billing")
+	waitStatus(t, p, "billing", func(s Status) bool { return s.Owned && s.Firing == 1 })
+	snapshot, _ := p.Alerts("billing")
+	n0 := stub.requests()
+	alerts, ok, err = p.LookupAlerts(context.Background(), "billing")
+	if err != nil || !ok {
+		t.Fatalf("owner LookupAlerts = %v, %v, %v; want the snapshot without error", alerts, ok, err)
+	}
+	if n := stub.requests(); n != n0 {
+		t.Fatalf("owner lookup served %d - %d new requests, want none", n, n-n0)
+	}
+	if len(alerts) != len(snapshot) {
+		t.Fatalf("owner lookup = %d alerts, snapshot = %d", len(alerts), len(snapshot))
+	}
+}
+
+func TestLookupAlertsNonOwnerAppliesLabelsAndSorts(t *testing.T) {
+	stub := newStubAM(t)
+	// Both alerts carry env=staging, which the configured labels override
+	// with prod; the instances differ, so the final label sets (and the
+	// relayed fingerprints) stay distinct.
+	a := mkAlert("fp-a")
+	a.Labels["env"] = "staging"
+	b := mkAlert("fp-b")
+	b.Labels["env"] = "staging"
+	stub.setAlerts(b, a)
+	target := testTarget("billing", time.Minute, stub.url())
+	target.Labels = map[string]string{"env": "prod"}
+	p, _, _, stop := coordinatedPoller(t, testConfig(state.ModeClassic, 2, target), nil)
+	defer stop()
+
+	alerts, ok, err := p.LookupAlerts(context.Background(), "billing")
+	if err != nil || !ok {
+		t.Fatalf("LookupAlerts = %v, %v, %v; want the fresh fetch without error", alerts, ok, err)
+	}
+	if len(alerts) != 2 {
+		t.Fatalf("lookup = %d alerts, want 2", len(alerts))
+	}
+	for i := 1; i < len(alerts); i++ {
+		if alerts[i-1].Fingerprint >= alerts[i].Fingerprint {
+			t.Fatalf("lookup order %v, %v is not sorted by relayed fingerprint", alerts[i-1].Fingerprint, alerts[i].Fingerprint)
+		}
+	}
+	for _, got := range alerts {
+		// Override policy: the configured value wins on conflict and is
+		// added when missing.
+		if got.Labels["env"] != "prod" || got.Labels["alertname"] == "" || got.Labels["instance"] == "" {
+			t.Fatalf("final labels = %v, want the configured labels applied", got.Labels)
+		}
+		if got.SourceLabels["env"] != "staging" {
+			t.Fatalf("source labels = %v, want the pristine Alertmanager labels", got.SourceLabels)
+		}
+		if got.SourceFingerprint == "" || got.SourceFingerprint == got.Fingerprint {
+			t.Fatalf("source fingerprint = %q, relayed = %q; want distinct values", got.SourceFingerprint, got.Fingerprint)
+		}
+		if want := labels.Fingerprint("billing", got.Labels); got.Fingerprint != want {
+			t.Fatalf("relayed fingerprint = %q, want %q", got.Fingerprint, want)
+		}
+	}
+}
+
+func TestLookupAlertsAllURLsDownIsError(t *testing.T) {
+	stub := newStubAM(t)
+	p, _, _, stop := coordinatedPoller(t, testConfig(state.ModeClassic, 2, testTarget("billing", time.Minute, stub.url())), nil)
+	defer stop()
+
+	stub.setCode(500)
+	_, ok, err := p.LookupAlerts(context.Background(), "billing")
+	if !ok {
+		t.Fatal("LookupAlerts reported unknown target, want the fetch attempt")
+	}
+	if !errors.Is(err, alertmanager.ErrAllDown) {
+		t.Fatalf("lookup error = %v, want it to wrap ErrAllDown", err)
+	}
+}
+
+func TestLookupAlertsUnknownTarget(t *testing.T) {
+	stub := newStubAM(t)
+	p, _, _, stop := coordinatedPoller(t, testConfig(state.ModeClassic, 2, testTarget("billing", time.Minute, stub.url())), nil)
+	defer stop()
+
+	alerts, ok, err := p.LookupAlerts(context.Background(), "nope")
+	if ok || err != nil || alerts != nil {
+		t.Fatalf("LookupAlerts(unknown) = %v, %v, %v; want nil, false, nil", alerts, ok, err)
+	}
+}
+
+func TestLookupAlertsConcurrentNonOwner(t *testing.T) {
+	stub := newStubAM(t)
+	stub.setAlerts(mkAlert("fp-1"), mkAlert("fp-2"))
+	target := testTarget("billing", time.Minute, stub.url())
+	target.Labels = map[string]string{"env": "prod"}
+	p, _, _, stop := coordinatedPoller(t, testConfig(state.ModeClassic, 2, target), nil)
+	defer stop()
+
+	// Twenty concurrent lookups on the non-owner path: every lookup builds
+	// its own label merger, and -race must stay quiet about it.
+	const workers = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			alerts, ok, err := p.LookupAlerts(context.Background(), "billing")
+			if err != nil || !ok || len(alerts) != 2 {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	select {
+	case err := <-errs:
+		t.Fatalf("concurrent lookup failed: %v", err)
+	default:
+	}
+}
