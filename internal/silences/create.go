@@ -27,6 +27,17 @@ import (
 // magnitude of headroom while refusing oversized junk before it is decoded.
 const maxCreateBodyBytes = 64 << 10
 
+// bodyReadTimeout bounds the time the create request body may take to
+// arrive. The API server sets no ReadTimeout by design, so without this
+// bound a client that sends the headers and then stalls would hold the
+// handler goroutine forever on the body read.
+const bodyReadTimeout = 30 * time.Second
+
+// bodyReadDeadline returns the absolute deadline of the body read. It is a
+// test knob: tests that need a short deadline replace the variable while no
+// parallel test runs and restore it afterwards.
+var bodyReadDeadline = func() time.Time { return time.Now().Add(bodyReadTimeout) }
+
 // createRequest is the body of POST /api/v1/silences. Exactly one term
 // (duration or endsAt) and exactly one selector (fingerprint or matchers).
 type createRequest struct {
@@ -77,7 +88,12 @@ func (h *Handler) createSilence(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errTypeBadData, "comment must not be empty")
 		return
 	}
-	endsAt, err := resolveTerm(req, h.now())
+	// One clock reading serves the term validation and the silence start:
+	// a second reading a moment later could not change endsAt (the client
+	// computed it against the first) but could silently shorten the silence
+	// by the time the two readings drifted apart.
+	now := h.now()
+	endsAt, err := resolveTerm(req, now)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, errTypeBadData, err.Error())
 		return
@@ -102,7 +118,7 @@ func (h *Handler) createSilence(w http.ResponseWriter, r *http.Request) {
 
 	post := alertmanager.PostSilence{
 		Matchers:  matchers,
-		StartsAt:  h.now(),
+		StartsAt:  now,
 		EndsAt:    endsAt,
 		CreatedBy: req.CreatedBy,
 		Comment:   req.Comment,
@@ -257,8 +273,15 @@ func matchersFromLabels(labels map[string]string) []alertmanager.Matcher {
 }
 
 // readBody reads the request body under the given cap and answers
-// payload_too_large when it is larger.
+// payload_too_large when it is larger. The read runs under a read deadline
+// (see bodyReadTimeout) so a slow client cannot hold the goroutine forever.
+// On success the deadline is cleared, so the upstream wait after the read is
+// not cut; on a failure path it stays in place - expired it forces the
+// connection closed right after the answer, so a stalled client cannot hold
+// the serving goroutine on the drain either.
 func (h *Handler) readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	rc := http.NewResponseController(w)
+	deadlineErr := rc.SetReadDeadline(bodyReadDeadline())
 	data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, errTypeBadData, "cannot read the request body")
@@ -268,6 +291,9 @@ func (h *Handler) readBody(w http.ResponseWriter, r *http.Request, limit int64) 
 		writeError(w, http.StatusRequestEntityTooLarge, errTypePayloadTooLarge,
 			fmt.Sprintf("the request body exceeds the %d byte limit", limit))
 		return nil, false
+	}
+	if deadlineErr == nil {
+		_ = rc.SetReadDeadline(time.Time{})
 	}
 	return data, true
 }

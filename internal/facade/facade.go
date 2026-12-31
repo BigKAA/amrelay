@@ -245,3 +245,8 @@ func (r *responseRecorder) WriteHeader(code int) {
 	r.code = code
 	r.ResponseWriter.WriteHeader(code)
 }
+
+// Unwrap exposes the underlying writer to http.ResponseController, so the
+// read deadline set on the body read in readBody reaches the real
+// connection despite the recorder in between.
+func (r *responseRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }

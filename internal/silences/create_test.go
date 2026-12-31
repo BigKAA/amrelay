@@ -5,6 +5,9 @@ package silences
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,6 +57,51 @@ func silencedTwins(t *testing.T) (*harness, string) {
 		return http.StatusOK, `{"silenceID":"sil-twins"}`
 	})
 	return hs, relayed
+}
+
+// TestSilenceCreateSlowBodyReadDeadline pins that a client which sends the
+// headers of a create request and then stalls is answered 400 within the
+// body read deadline instead of holding the handler goroutine forever.
+func TestSilenceCreateSlowBodyReadDeadline(t *testing.T) {
+	hs := newHarnessWithTargets(t, nil)
+	orig := bodyReadDeadline
+	bodyReadDeadline = func() time.Time { return time.Now().Add(150 * time.Millisecond) }
+	t.Cleanup(func() { bodyReadDeadline = orig })
+
+	mux := http.NewServeMux()
+	hs.h.Register(mux)
+	srv := newTestServer(t, mux)
+	host := srv.URL[len("http://"):]
+
+	conn, err := net.Dial("tcp", host)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	// Declare a body longer than what is sent: the read stalls until the
+	// deadline, the request was never completed by the client.
+	request := "POST /api/v1/silences HTTP/1.1\r\n" +
+		"Host: " + host + "\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Content-Length: 1000\r\n\r\n"
+	if _, err := io.WriteString(conn, request); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+
+	start := time.Now()
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	raw, err := io.ReadAll(conn)
+	elapsed := time.Since(start)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("read answer: %v", err)
+	}
+	answer := string(raw)
+	if !strings.Contains(answer, "400 Bad Request") || !strings.Contains(answer, "cannot read the request body") {
+		t.Fatalf("answer = %q, want 400 with the body read failure", answer)
+	}
+	if elapsed > 2500*time.Millisecond {
+		t.Errorf("the stalled body held the request for %s, want an answer within the deadline", elapsed)
+	}
 }
 
 func TestSilenceCreateWithDuration(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/BigKAA/amrelay/internal/alertmanager"
 	"github.com/BigKAA/amrelay/internal/audit"
@@ -18,6 +19,17 @@ import (
 // orders of magnitude of headroom while refusing oversized junk before it
 // is buffered and forwarded.
 const maxForwardBodyBytes = 1 << 20
+
+// bodyReadTimeout bounds the time the body of a forwarded POST may take to
+// arrive. The API server sets no ReadTimeout by design, so without this
+// bound a client that sends the headers and then stalls would hold the
+// handler goroutine forever on the body read.
+const bodyReadTimeout = 30 * time.Second
+
+// bodyReadDeadline returns the absolute deadline of the body read. It is a
+// test knob: tests that need a short deadline replace the variable while no
+// parallel test runs and restore it afterwards.
+var bodyReadDeadline = func() time.Time { return time.Now().Add(bodyReadTimeout) }
 
 // alerts forwards GET /am/{target}/api/v2/alerts.
 func (h *Handler) alerts(w http.ResponseWriter, r *http.Request, target string) {
@@ -186,8 +198,15 @@ func (h *Handler) forwardAndCopy(w http.ResponseWriter, r *http.Request, client 
 }
 
 // readBody reads the body of a forwarded POST under the cap and answers 413
-// when it is larger; the oversized body never reaches Alertmanager.
+// when it is larger; the oversized body never reaches Alertmanager. The read
+// runs under a read deadline (see bodyReadTimeout) so a slow client cannot
+// hold the goroutine forever. On success the deadline is cleared, so the
+// upstream wait after the read is not cut; on a failure path it stays in
+// place - expired it forces the connection closed right after the answer, so
+// a stalled client cannot hold the serving goroutine on the drain either.
 func (h *Handler) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	rc := http.NewResponseController(w)
+	deadlineErr := rc.SetReadDeadline(bodyReadDeadline())
 	data, err := io.ReadAll(io.LimitReader(r.Body, maxForwardBodyBytes+1))
 	if err != nil {
 		h.writeError(w, http.StatusBadRequest, "cannot read the request body", "")
@@ -196,6 +215,9 @@ func (h *Handler) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool
 	if int64(len(data)) > maxForwardBodyBytes {
 		h.writeError(w, http.StatusRequestEntityTooLarge, errorTooLarge, "")
 		return nil, false
+	}
+	if deadlineErr == nil {
+		_ = rc.SetReadDeadline(time.Time{})
 	}
 	return data, true
 }
