@@ -15,7 +15,7 @@ The service runs two independent HTTP listeners: the main API on `:8080` (silenc
 
 ## Replica coordination
 
-Several amrelay replicas can share one set of Alertmanagers: every target is polled by exactly one of them. The behavior is selected with the `coordination` section and applies to both relay modes:
+Several amrelay replicas can share one set of Alertmanagers: while every replica is up, every target is polled by exactly one of them. When a replica is down, nobody polls the targets it owned - the second alerting rule below catches exactly that. The behavior is selected with the `coordination` section and applies to both relay modes:
 
 - `coordination.type: none` (default) - the replica runs alone and owns every target.
 - `coordination.type: static` - the targets are partitioned across a fixed number of replicas by shard: a replica owns the target exactly when `uint64(sha256(name)[0:8], big-endian) % shard_count == shard_index`. The rule needs no communication: every replica computes the same partition from the target names alone. Set `shard_index` (0-based) and `shard_count` per replica.
