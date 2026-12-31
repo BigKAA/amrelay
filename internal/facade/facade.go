@@ -22,10 +22,12 @@
 //
 // Concurrency: the same lock-free shape as the silence API - the poller
 // hands out clients that are safe for concurrent use, and the handler owns
-// nothing mutable. The number of concurrent upstream forwards is bounded
-// (maxConcurrentForwards): every answer is buffered whole, so an
-// unbounded forward width could multiply that memory without a ceiling; an
-// over-limit request answers 503 immediately and is not audited.
+// nothing mutable. The number of concurrent upstream calls is bounded by
+// the shared limiter from Options (limit.MaxConcurrentForwards in the
+// wiring, one instance shared with the silence API): every answer is
+// buffered whole, so an unbounded upstream width could multiply that memory
+// without a ceiling; an over-limit request answers 503 immediately and is
+// not audited.
 package facade
 
 import (
@@ -41,6 +43,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/BigKAA/amrelay/internal/limit"
 	"github.com/BigKAA/amrelay/internal/poller"
 )
 
@@ -73,14 +76,6 @@ const (
 	errorTooManyConcurrent = "too many concurrent requests"
 )
 
-// maxConcurrentForwards bounds how many requests one facade handler
-// forwards at the same time. Every answer is buffered whole - the upstream
-// body cap alone allows 32 MiB per answer - so an unbounded number of
-// concurrent forwards could multiply that memory without a ceiling; the
-// constant keeps the worst case proportional to one fixed number while
-// leaving the fork's provider ample parallel load.
-const maxConcurrentForwards = 32
-
 // targetNamePattern mirrors the config validation of target names. A
 // requested name outside the pattern cannot be a configured target, and it
 // is also not a safe metric label: those requests are recorded under
@@ -96,6 +91,10 @@ type Options struct {
 	// Logger receives the access log and forward failures; nil uses
 	// slog.Default().
 	Logger *slog.Logger
+	// Limiter bounds the concurrent upstream calls of this handler. nil
+	// means unlimited, which keeps small tests unbounded; the wiring passes
+	// one instance shared with the silence API (limit.New(32)).
+	Limiter *limit.Limiter
 }
 
 // Handler serves the Alertmanager facade. Mount the routes before the API
@@ -104,9 +103,9 @@ type Handler struct {
 	poller  *poller.Poller
 	logger  *slog.Logger
 	metrics *facadeMetrics // nil when the registry is nil
-	// forwardSlots is the bounded semaphore of concurrent upstream
-	// forwards; capacity maxConcurrentForwards.
-	forwardSlots chan struct{}
+	// limiter is the bounded semaphore of concurrent upstream calls; nil
+	// means unlimited.
+	limiter *limit.Limiter
 }
 
 // Registrar is the route registration surface the handler needs; *server.API
@@ -130,10 +129,10 @@ func New(opts Options) (*Handler, error) {
 		return nil, err
 	}
 	return &Handler{
-		poller:       opts.Poller,
-		logger:       logger,
-		metrics:      metrics,
-		forwardSlots: make(chan struct{}, maxConcurrentForwards),
+		poller:  opts.Poller,
+		logger:  logger,
+		metrics: metrics,
+		limiter: opts.Limiter,
 	}, nil
 }
 
@@ -165,17 +164,15 @@ func (h *Handler) mountRoute(r Registrar, pattern, route string, methods []strin
 			h.writeError(rec, http.StatusMethodNotAllowed, errorMethod, strings.Join(methods, ", "))
 			return
 		}
-		// Bounded concurrency: the process forwards at most
-		// maxConcurrentForwards requests at once. An over-limit request is
-		// answered immediately, counted in the request metric, and audited
-		// by no one - nothing reached Alertmanager.
-		select {
-		case h.forwardSlots <- struct{}{}:
-			defer func() { <-h.forwardSlots }()
-		default:
+		// Bounded concurrency: the process forwards at most as many
+		// requests at once as the shared limiter has slots. An over-limit
+		// request is answered immediately, counted in the request metric,
+		// and audited by no one - nothing reached Alertmanager.
+		if !h.limiter.TryAcquire() {
 			h.writeError(rec, http.StatusServiceUnavailable, errorTooManyConcurrent, "")
 			return
 		}
+		defer h.limiter.Release()
 		fn(rec, r, r.PathValue("target"))
 	}))
 }

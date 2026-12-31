@@ -145,6 +145,15 @@ func (h *Handler) createSilence(w http.ResponseWriter, r *http.Request) {
 		CreatedBy: req.CreatedBy,
 		Comment:   req.Comment,
 	}
+	// Shared upstream bound: without a free slot the write is refused before
+	// it reaches Alertmanager, counted as a failed operation, and audited by
+	// no one - there is nothing to audit.
+	if !h.limiter.TryAcquire() {
+		h.metrics.record(req.Target, opCreate, resultError)
+		writeTooManyConcurrent(w)
+		return
+	}
+	defer h.limiter.Release()
 	silenceID, err := client.CreateSilence(r.Context(), post)
 	if err != nil {
 		h.metrics.record(req.Target, opCreate, resultError)

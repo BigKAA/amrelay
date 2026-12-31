@@ -162,6 +162,13 @@ func (h *harness) handlerWithLogs(t *testing.T) *Handler {
 // against a fresh stub, plus any extra targets. Labels may be nil. The
 // poller is NOT started; tests start it with start().
 func newHarnessWithTargets(t *testing.T, labels map[string]string, extra ...config.Target) *harness {
+	return newHarnessWithOptions(t, labels, nil, extra...)
+}
+
+// newHarnessWithOptions is newHarnessWithTargets with handler Options tweaks
+// applied before the handler is built (test knobs: the shared limiter, the
+// body read timeout).
+func newHarnessWithOptions(t *testing.T, labels map[string]string, apply func(*Options), extra ...config.Target) *harness {
 	t.Helper()
 	am := newAMStub(t)
 	target := config.Target{
@@ -183,7 +190,11 @@ func newHarnessWithTargets(t *testing.T, labels map[string]string, extra ...conf
 	if err != nil {
 		t.Fatalf("poller.New: %v", err)
 	}
-	h, err := New(Options{Poller: p, Logger: testLogger(), Now: func() time.Time { return testNow }})
+	opts := Options{Poller: p, Logger: testLogger(), Now: func() time.Time { return testNow }}
+	if apply != nil {
+		apply(&opts)
+	}
+	h, err := New(opts)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

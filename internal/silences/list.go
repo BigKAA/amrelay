@@ -67,6 +67,15 @@ func (h *Handler) listSilences(w http.ResponseWriter, r *http.Request) {
 		pathAndQuery += "?" + encoded
 	}
 
+	// Shared upstream bound: the answer is buffered whole, so without a free
+	// slot the list is refused at once instead of queueing (the list has no
+	// operation metric and no audit record of its own).
+	if !h.limiter.TryAcquire() {
+		writeTooManyConcurrent(w)
+		return
+	}
+	defer h.limiter.Release()
+
 	result, err := client.Forward(r.Context(), http.MethodGet, pathAndQuery, nil, "")
 	if err != nil {
 		h.writeUpstreamError(w, err)

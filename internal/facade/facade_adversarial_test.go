@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/BigKAA/amrelay/internal/config"
+	"github.com/BigKAA/amrelay/internal/limit"
 	"github.com/BigKAA/amrelay/internal/poller"
 	"github.com/BigKAA/amrelay/internal/state"
 )
@@ -465,9 +466,9 @@ func TestFacadeConcurrentRequests(t *testing.T) {
 }
 
 // TestFacadeConcurrentForwardsBounded pins the concurrency bound: of
-// maxConcurrentForwards+1 concurrent requests against a slow upstream,
-// exactly maxConcurrentForwards reach it and one is answered 503 at once;
-// after they finish the next request passes.
+// limit.MaxConcurrentForwards+1 concurrent requests against a slow upstream,
+// exactly limit.MaxConcurrentForwards reach it and one is answered 503 at
+// once; after they finish the next request passes.
 func TestFacadeConcurrentForwardsBounded(t *testing.T) {
 	var mu sync.Mutex
 	inFlight := 0
@@ -496,7 +497,7 @@ func TestFacadeConcurrentForwardsBounded(t *testing.T) {
 	}
 	hs := newHarness(t, target)
 
-	requests := maxConcurrentForwards + 1
+	requests := limit.MaxConcurrentForwards + 1
 	results := make(chan int, requests)
 	for range requests {
 		go func() {
@@ -509,7 +510,7 @@ func TestFacadeConcurrentForwardsBounded(t *testing.T) {
 	waitUntil(t, 2*time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return inFlight == maxConcurrentForwards
+		return inFlight == limit.MaxConcurrentForwards
 	})
 
 	// Exactly one request is answered 503 while the upstream stays

@@ -26,6 +26,7 @@ import (
 	"github.com/BigKAA/amrelay/internal/config"
 	"github.com/BigKAA/amrelay/internal/dispatcher"
 	"github.com/BigKAA/amrelay/internal/facade"
+	"github.com/BigKAA/amrelay/internal/limit"
 	"github.com/BigKAA/amrelay/internal/logging"
 	"github.com/BigKAA/amrelay/internal/poller"
 	"github.com/BigKAA/amrelay/internal/reconcile"
@@ -327,11 +328,17 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 	// Fork mode adds the silence management API and the Alertmanager facade
 	// to the API server (FR-S6, FR-S8): classic mode registers none of
 	// these routes, so /api/v1/* and /am/* answer the mux's own 404 there.
+	// Both surfaces call the same Alertmanager upstreams and buffer whole
+	// answers, so they share ONE process-wide upstream limiter: the combined
+	// width of facade forwards and silence API calls stays bounded by a
+	// single number.
 	if cfg.Mode == state.ModeFork {
+		upstreamLimiter := limit.New(limit.MaxConcurrentForwards)
 		silenceAPI, err := silences.New(silences.Options{
 			Poller:   p,
 			Registry: telemetry.Registry(),
 			Logger:   logger,
+			Limiter:  upstreamLimiter,
 		})
 		if err != nil {
 			return failStart("cannot start silence api", err)
@@ -340,6 +347,7 @@ func runServe(ctx context.Context, signals <-chan os.Signal, args []string, stdo
 			Poller:   p,
 			Registry: telemetry.Registry(),
 			Logger:   logger,
+			Limiter:  upstreamLimiter,
 		})
 		if err != nil {
 			return failStart("cannot start facade", err)

@@ -44,6 +44,17 @@ func (h *Handler) deleteSilence(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Shared upstream bound: the prefetch and the delete both call the
+	// upstream, so without a free slot the delete is refused before either,
+	// counted as a failed operation, and audited by no one - nothing reached
+	// Alertmanager.
+	if !h.limiter.TryAcquire() {
+		h.metrics.record(target, opDelete, resultError)
+		writeTooManyConcurrent(w)
+		return
+	}
+	defer h.limiter.Release()
+
 	silence, prefetchErr := client.GetSilence(r.Context(), id)
 	alreadyAbsent := errors.Is(prefetchErr, alertmanager.ErrNotFound)
 	alreadyExpired := silence != nil && silence.Status.State == "expired"

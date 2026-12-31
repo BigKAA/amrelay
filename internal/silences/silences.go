@@ -28,6 +28,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/BigKAA/amrelay/internal/limit"
 	"github.com/BigKAA/amrelay/internal/poller"
 )
 
@@ -38,7 +39,14 @@ const (
 	errTypeUpstream         = "upstream"
 	errTypeMethodNotAllowed = "method_not_allowed"
 	errTypePayloadTooLarge  = "payload_too_large"
+	errTypeUnavailable      = "unavailable"
 )
+
+// errorTooManyConcurrent is the error text answered when the shared
+// upstream concurrency limiter has no free slot: the request would otherwise
+// buffer another upstream answer, so it is refused at once (503) instead of
+// queueing.
+const errorTooManyConcurrent = "too many concurrent requests"
 
 // Target states as the targets endpoint renders them.
 const (
@@ -56,6 +64,10 @@ type Options struct {
 	Registry prometheus.Registerer
 	// Logger receives the audit records; nil uses slog.Default().
 	Logger *slog.Logger
+	// Limiter bounds the concurrent upstream calls of this handler. nil
+	// means unlimited, which keeps small tests unbounded; the wiring passes
+	// one instance shared with the Alertmanager facade (limit.New(32)).
+	Limiter *limit.Limiter
 	// Now is the clock used for silence startsAt and duration endsAt; nil
 	// means time.Now. For tests.
 	Now func() time.Time
@@ -66,6 +78,7 @@ type Options struct {
 type Handler struct {
 	poller  *poller.Poller
 	logger  *slog.Logger
+	limiter *limit.Limiter // nil means unlimited
 	now     func() time.Time
 	metrics *opMetrics // nil when the registry is nil
 }
@@ -106,9 +119,18 @@ func New(opts Options) (*Handler, error) {
 	return &Handler{
 		poller:  opts.Poller,
 		logger:  logger,
+		limiter: opts.Limiter,
 		now:     now,
 		metrics: metrics,
 	}, nil
+}
+
+// writeTooManyConcurrent answers 503 with the unavailable envelope when the
+// shared upstream limiter has no free slot. Nothing reached Alertmanager, so
+// no audit record is written; the caller decides whether the operation
+// metric counts the refusal.
+func writeTooManyConcurrent(w http.ResponseWriter) {
+	writeError(w, http.StatusServiceUnavailable, errTypeUnavailable, errorTooManyConcurrent)
 }
 
 // Register mounts the silence API routes on the registrar. The method

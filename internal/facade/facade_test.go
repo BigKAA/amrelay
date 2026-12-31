@@ -20,6 +20,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/BigKAA/amrelay/internal/config"
+	"github.com/BigKAA/amrelay/internal/limit"
 	"github.com/BigKAA/amrelay/internal/poller"
 	"github.com/BigKAA/amrelay/internal/state"
 )
@@ -130,7 +131,7 @@ func newHarness(t *testing.T, extra ...config.Target) *harness {
 	if err != nil {
 		t.Fatalf("poller.New: %v", err)
 	}
-	h, err := New(Options{Poller: p, Registry: reg, Logger: testLogger()})
+	h, err := New(Options{Poller: p, Registry: reg, Logger: testLogger(), Limiter: limit.New(limit.MaxConcurrentForwards)})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
