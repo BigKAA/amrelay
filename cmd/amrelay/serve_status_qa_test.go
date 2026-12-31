@@ -78,7 +78,11 @@ func TestServeStatusEndpointsAnswerWhileTargetPollHangs(t *testing.T) {
 		case <-r.Context().Done():
 		}
 	})
-	healthy := newAlertmanagerStub(t, oneAlertJSON)
+	// The healthy target polls its own alert with a distinct fingerprint,
+	// so its snapshot data is recognizable against the shared oneAlertJSON
+	// the other tests serve.
+	healthy := newAlertmanagerStub(t,
+		`[{"labels":{"alertname":"HealthyAlert","instance":"web-9"},"annotations":{"summary":"ok"},"startsAt":"2026-01-01T12:00:00Z","status":{"state":"active","silencedBy":[],"inhibitedBy":[]},"fingerprint":"fp-healthy-9"}]`)
 
 	keepURL := newKeepStub(t)
 	path := writeTempConfig(t, `
@@ -346,10 +350,10 @@ func TestServeMetricsExposesEveryFRO1Family(t *testing.T) {
 				k = 30
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(fmt.Sprintf(
+			_, _ = fmt.Fprintf(w,
 				`[{"labels":{"alertname":"FRO1Alert","instance":"web-1"},`+
 					`"annotations":{"summary":"s-%d"},"startsAt":"2026-01-01T12:00:00Z",`+
-					`"status":{"state":"active","silencedBy":[],"inhibitedBy":[]},"fingerprint":"fp-fro1-1"}]`, k)))
+					`"status":{"state":"active","silencedBy":[],"inhibitedBy":[]},"fingerprint":"fp-fro1-1"}]`, k)
 		}
 	})
 	// The Keep stub answers the reconciliation query with an empty result.
@@ -480,11 +484,9 @@ telemetry:
 	}
 
 	cancel()
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("serve exit code = %d, want 0", code)
-		}
+	code := <-done
+	if code != 0 {
+		t.Fatalf("serve exit code = %d, want 0", code)
 	}
 }
 
