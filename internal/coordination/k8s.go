@@ -238,7 +238,14 @@ func resolveK8sNamespace(option, configured string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("coordination: cannot resolve the lease namespace for k8s coordination: set coordination.namespace or run inside a cluster with %s: %w", inClusterNamespacePath, err)
 	}
-	return strings.TrimSpace(string(data)), nil
+	namespace := strings.TrimSpace(string(data))
+	if namespace == "" {
+		// A whitespace-only file would resolve to the empty namespace and
+		// scatter the Leases outside the operator's RBAC scope: refuse to
+		// guess and name both fixes.
+		return "", fmt.Errorf("coordination: the namespace file %s contains no namespace; set coordination.namespace or verify that the pod's service account projects the namespace", inClusterNamespacePath)
+	}
+	return namespace, nil
 }
 
 // Owns reports the per-target flag the elector callbacks maintain; an

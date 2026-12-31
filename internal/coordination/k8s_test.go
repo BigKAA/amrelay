@@ -738,6 +738,24 @@ func TestK8sNamespaceResolution(t *testing.T) {
 		}
 	})
 
+	t.Run("whitespace-only file is an error", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "namespace")
+		if err := os.WriteFile(path, []byte("\n  \n"), 0o600); err != nil {
+			t.Fatalf("write the namespace file: %v", err)
+		}
+		inClusterNamespacePath = path
+		_, err := New(Options{
+			Config:   k8sTestConfig("", time.Second, "billing"),
+			Client:   cs,
+			Identity: "i",
+			Logger:   discardLogger(),
+		})
+		if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "set coordination.namespace") {
+			t.Fatalf("New error = %v, want the empty namespace file error naming %s and the fixes", err, path)
+		}
+	})
+
 	t.Run("nothing available is an error", func(t *testing.T) {
 		inClusterNamespacePath = "/nonexistent/namespace"
 		_, err := New(Options{
