@@ -1,9 +1,11 @@
 // Adversarial tests for the single-request replay policy and the facade
 // forwarder: a write whose connection was closed after the server read the
 // body is never replayed, a write failing at the TLS handshake is replayed,
-// 429 answers and cancelled contexts stop the loop, the upstream error
-// message stays capped over a real HTTP round trip, and Forward carries the
-// raw query and the caller's content type byte-for-byte.
+// a write dying on a reused keep-alive connection is never replayed while a
+// GET under the same failure is, 429 answers and cancelled contexts stop the
+// loop, the upstream error message stays capped over a real HTTP round trip,
+// and Forward carries the raw query and the caller's content type
+// byte-for-byte.
 package alertmanager
 
 import (
@@ -15,6 +17,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -97,7 +100,7 @@ func readBodyThenClose(t *testing.T) *httptest.Server {
 
 // TestPOSTReadThenDisconnectIsNotReplayed pins the write replay policy for
 // the hardest shape: the server received and read the body and then dropped
-// the connection without answering. The error is not a connect-phase error,
+// the connection without answering. The transport handed a connection over,
 // so neither POST nor DELETE may be replayed on the second URL.
 func TestPOSTReadThenDisconnectIsNotReplayed(t *testing.T) {
 	hijack := readBodyThenClose(t)
@@ -126,10 +129,101 @@ func TestPOSTReadThenDisconnectIsNotReplayed(t *testing.T) {
 	}
 }
 
+// keepAliveDropStub answers the first request of the connection with 200
+// (so the transport pools the keep-alive connection) and drops every further
+// request by hijacking the connection and closing it after the request was
+// fully written and read: the write reached a server, a replay would
+// duplicate it.
+func keepAliveDropStub(t *testing.T, firstAnswer string) *httptest.Server {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, firstAnswer)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestWriteOnReusedConnectionIsNotReplayed pins the write replay policy for
+// a reused keep-alive connection: the first POST succeeds and pools the
+// connection, the second POST reuses it and the server drops the connection
+// after reading the request. The transport handed a connection over, so the
+// failed write is never replayed on the second URL.
+func TestWriteOnReusedConnectionIsNotReplayed(t *testing.T) {
+	dropping := keepAliveDropStub(t, `{"silenceID":"first"}`)
+	fallback := newRawQueryStub(t, func(*http.Request) (int, string) {
+		return http.StatusOK, `{"silenceID":"replayed"}`
+	})
+	client := mustClient(t, Options{
+		URLs:    []string{dropping.URL, fallback.url()},
+		Timeout: 5 * time.Second,
+	})
+
+	id, err := client.CreateSilence(context.Background(), samplePost())
+	if err != nil || id != "first" {
+		t.Fatalf("the first CreateSilence = (%q, %v), want success on the first URL", id, err)
+	}
+	if _, err := client.CreateSilence(context.Background(), samplePost()); err == nil {
+		t.Fatal("the second CreateSilence on a dropped connection must fail")
+	}
+	if _, _, _, posts, deletes, _ := fallback.snapshot(); posts != 0 || deletes != 0 {
+		t.Errorf("the dropped write on a reused connection was replayed (posts=%d, deletes=%d), want none", posts, deletes)
+	}
+
+	// DELETE follows the same rule on the already-warmed connection.
+	if err := client.DeleteSilence(context.Background(), "sil-abc"); err == nil {
+		t.Fatal("the DELETE on a dropped connection must fail")
+	}
+	if _, _, _, posts, deletes, _ := fallback.snapshot(); posts != 0 || deletes != 0 {
+		t.Errorf("the dropped DELETE on a reused connection was replayed (posts=%d, deletes=%d), want none", posts, deletes)
+	}
+}
+
+// TestGETOnReusedConnectionIsReplayed pins that a GET is replayed on the
+// next URL even when it died on a pooled keep-alive connection after being
+// written: reads have no side effects, so the connection-based exception
+// does not apply to them.
+func TestGETOnReusedConnectionIsReplayed(t *testing.T) {
+	dropping := keepAliveDropStub(t, `[]`)
+	fallback := newRawQueryStub(t, func(*http.Request) (int, string) {
+		return http.StatusOK, `[]`
+	})
+	client := mustClient(t, Options{
+		URLs:    []string{dropping.URL, fallback.url()},
+		Timeout: 5 * time.Second,
+	})
+
+	if _, err := client.Silences(context.Background()); err != nil {
+		t.Fatalf("the first Silences call = %v, want success on the first URL", err)
+	}
+	if _, err := client.Silences(context.Background()); err != nil {
+		t.Fatalf("Silences past a dropped reused connection: %v, want the fallback answer", err)
+	}
+	if _, _, _, _, _, gets := fallback.snapshot(); gets != 1 {
+		t.Errorf("second URL GET requests = %d, want 1: a GET is always replayed", gets)
+	}
+}
+
 // TestPOSTTLSHandshakeFailureIsReplayed pins that a write which never got
-// past the TLS handshake is treated as a connect-phase error and replayed on
-// the next URL: the first server runs TLS with a certificate the client does
-// not trust, so the request never reached it.
+// past the TLS handshake is replayed on the next URL: the first server runs
+// TLS with a certificate the client does not trust, so the handshake fails
+// and the transport never hands a connection to the request - not a single
+// byte of it was written anywhere.
 func TestPOSTTLSHandshakeFailureIsReplayed(t *testing.T) {
 	tlsStub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)

@@ -2,8 +2,8 @@
 // single-request operations: request shape, response parsing, 404
 // semantics, the UpstreamError mapping, and the rule that a GET may be
 // replayed on the next URL after any failure while a write is replayed only
-// when it never reached a server. Alertmanagers are emulated with httptest
-// servers, no real network is touched.
+// when the transport never handed a connection to it. Alertmanagers are
+// emulated with httptest servers, no real network is touched.
 package alertmanager
 
 import (
@@ -379,13 +379,18 @@ func TestWrite5xxIsNotReplayedOnNextURL(t *testing.T) {
 	}
 }
 
-// TestPOSTFailsOverAfterTLSAlert pins that a write whose TLS handshake is
-// answered with a server alert is replayed on the next URL: the peer
-// rejected the connection before the request was written, so a replay
-// cannot duplicate the silence. The server requires a client certificate
-// and the client presents none (verification of the server certificate is
-// left on), so the handshake ends with a server alert on every attempt.
-func TestPOSTFailsOverAfterTLSAlert(t *testing.T) {
+// TestPOSTAfterPostHandshakeTLSAlertIsNotReplayed pins the TLS 1.3 shape of
+// a rejected write: with a server that requires a client certificate and a
+// client that presents none, the peer's alert ("certificate required")
+// arrives only after the client completed the handshake and wrote the
+// request (the hook order on Go 1.25 is TLSHandshakeDone(ok) -> GotConn ->
+// WroteHeaders -> error). The transport handed a connection over and the
+// bytes left the process, so under the connection-based replay policy the
+// write is never replayed on the next URL - replaying here could duplicate
+// an operation whose bytes the peer already received. A handshake that
+// fails outright (an untrusted certificate) never hands a connection over
+// and is replayed instead; TestPOSTTLSHandshakeFailureIsReplayed pins that.
+func TestPOSTAfterPostHandshakeTLSAlertIsNotReplayed(t *testing.T) {
 	rejecting := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"silenceID":"never-reached"}`))
@@ -404,15 +409,11 @@ func TestPOSTFailsOverAfterTLSAlert(t *testing.T) {
 		CAFile:  writeCertPEM(t, rejecting),
 	})
 
-	id, err := client.CreateSilence(context.Background(), samplePost())
-	if err != nil {
-		t.Fatalf("CreateSilence past a TLS alert must fail over to the next url: %v", err)
+	if _, err := client.CreateSilence(context.Background(), samplePost()); err == nil {
+		t.Fatal("CreateSilence against a server rejecting the client certificate must fail")
 	}
-	if id != "s2" {
-		t.Errorf("silenceID = %q, want s2 from the second url", id)
-	}
-	if got := healthy.count(http.MethodPost); got != 1 {
-		t.Errorf("second URL POST requests = %d, want 1", got)
+	if got := healthy.count(http.MethodPost); got != 0 {
+		t.Errorf("second URL saw %d POST requests, want 0: the request was written before the alert arrived", got)
 	}
 }
 

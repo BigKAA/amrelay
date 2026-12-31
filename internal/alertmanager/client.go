@@ -19,12 +19,19 @@
 // the facade forwarder (Forward) are single-request operations: they try the
 // URLs in configured order instead of racing them. A GET may be replayed on
 // the next URL after any failure (reads have no side effects, and one HA
-// member can lag or be down while another answers). A write is replayed only
-// when the request never reached a server (failed dial, DNS or TLS
-// handshake); a write that reached a server and failed is never replayed,
-// because Alertmanager may have applied it and a replay could hold two
-// silences for one request. When every URL failed, these operations return
-// an error wrapping ErrAllDown with the last failure as the cause.
+// member can lag or be down while another answers). A write is replayed on
+// the next URL only when the transport never handed a connection to that
+// attempt: the connection, not the error type, decides. The transport hands
+// a connection to the request only after the TLS handshake, strictly before
+// the first byte of the request is written, so no handed-over connection
+// means not a single byte of the request was written anywhere and replaying
+// it on the next member is safe. Afterwards it is never replayed, because
+// Alertmanager may have applied it and a replay could hold two silences for
+// one request. (Under TLS 1.3 a server alert demanding a client certificate
+// completes the handshake on the client first and surfaces only when the
+// answer is read, so such a write was already sent on the connection and is
+// not replayed either.) When every URL failed, these operations return an
+// error wrapping ErrAllDown with the last failure as the cause.
 //
 // The optional Filter is passed to Alertmanager as the filter query parameter
 // (a matchers string such as team="ops"). Very old Alertmanager versions
@@ -36,17 +43,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/BigKAA/amrelay/internal/httpx"
@@ -341,23 +348,39 @@ type rawResponse struct {
 // pass a rejected answer through byte-for-byte. Transport errors are
 // returned as they came: url.Error names the URL and wraps the cause
 // (timeout, canceled context, connection refused) and carries no secrets.
-func (c *Client) callOne(ctx context.Context, method, base, pathAndQuery string, body []byte, contentType string) (*rawResponse, error) {
+//
+// The second return value reports whether the transport handed a connection
+// to this attempt (the httptrace GotConn hook fired). The transport hands a
+// connection over only once it is established, that is after the TLS
+// handshake, and it does so strictly before the first byte of the request is
+// written; a dial, DNS or handshake failure never calls the hook. So
+// !gotConn means not a single byte of this request was written anywhere,
+// which is the fact the write replay policy needs. WithClientTrace layers
+// the hook over any trace already in the context, so a caller's own hooks
+// keep working.
+func (c *Client) callOne(ctx context.Context, method, base, pathAndQuery string, body []byte, contentType string) (*rawResponse, bool, error) {
 	target, err := joinURL(base, pathAndQuery)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	req, err := c.newHTTPRequest(ctx, method, target, body, contentType)
+	// The hook fires on the transport goroutine and the flag is read after
+	// Do returned, so the store goes through an atomic.
+	var gotConn atomic.Bool
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
+	})
+	req, err := c.newHTTPRequest(traceCtx, method, target, body, contentType)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, gotConn.Load(), err
 	}
 	data, readErr := readLimited(resp.Body, maxBodyBytes)
 	_ = resp.Body.Close()
 	if readErr != nil {
-		return nil, fmt.Errorf("read response body: %w", readErr)
+		return nil, gotConn.Load(), fmt.Errorf("read response body: %w", readErr)
 	}
 	env := &rawResponse{
 		statusCode:  resp.StatusCode,
@@ -371,9 +394,9 @@ func (c *Client) callOne(ctx context.Context, method, base, pathAndQuery string,
 		if resp.StatusCode >= http.StatusBadRequest {
 			message = upstreamMessage(data)
 		}
-		return env, &UpstreamError{StatusCode: resp.StatusCode, Message: message}
+		return env, gotConn.Load(), &UpstreamError{StatusCode: resp.StatusCode, Message: message}
 	}
-	return env, nil
+	return env, gotConn.Load(), nil
 }
 
 // singleRequest performs one request against the target's URLs in configured
@@ -392,14 +415,15 @@ func (c *Client) singleRequest(ctx context.Context, method, pathAndQuery string,
 			// keep ErrAllDown out of the picture.
 			return lastResp, err
 		}
-		resp, err := c.callOne(ctx, method, base, pathAndQuery, body, contentType)
+		resp, gotConn, err := c.callOne(ctx, method, base, pathAndQuery, body, contentType)
 		if err == nil {
 			return resp, nil
 		}
 		lastResp, lastErr = resp, err
-		if !failOver(method, err) {
-			// The write reached a server and failed there: replaying it on
-			// another member could duplicate the effect.
+		if !failOver(method, gotConn) {
+			// A write whose connection was handed over reached a server and
+			// failed there: replaying it on another member could duplicate
+			// the effect.
 			return lastResp, err
 		}
 	}
@@ -413,50 +437,25 @@ func (c *Client) singleRequest(ctx context.Context, method, pathAndQuery string,
 	return lastResp, fmt.Errorf("%w: %w", ErrAllDown, lastErr)
 }
 
-// failOver reports whether the next URL should be tried after err: always
-// for a GET, and for a write only when the request never reached a server.
-func failOver(method string, err error) bool {
+// failOver reports whether the next URL should be tried after a failed
+// attempt: always for a GET (reads have no side effects, and one HA member
+// can lag or be down while another answers), and for a write only when the
+// transport never handed a connection to it. The connection, not the error
+// type, decides: the transport hands a connection to the request only after
+// the TLS handshake, strictly before the first byte of the request is
+// written, so no handed-over connection means not a single byte of the
+// request was written anywhere and replaying it on the next member is safe.
+// Once a connection was handed over the write is never replayed, whatever
+// the error, because Alertmanager may have applied it and a replay could
+// hold two silences for one request. This includes the TLS 1.3 shape where
+// a server alert demanding a client certificate completes the handshake on
+// the client first and surfaces when the answer is read: the request was
+// already written on that connection.
+func failOver(method string, gotConn bool) bool {
 	if method == http.MethodGet {
 		return true
 	}
-	return isConnectError(err)
-}
-
-// isConnectError reports whether err means the request never reached a
-// server: a failed dial (connection refused, DNS resolution) or a failed
-// TLS handshake (certificate errors, protocol mismatches, and a server
-// alert during the handshake such as handshake_failure or bad_certificate -
-// the peer rejected the connection before any request was written). Go
-// wraps these shapes in url.Error, so the check unwraps. A server alert is
-// reported two ways: crypto/tls wraps a received alert in an OpError with
-// the "remote error" operation, and a QUIC transport returns an error
-// wrapping tls.AlertError; both are matched. A bare EOF or unexpected EOF
-// is deliberately NOT connect-shaped: it can also mean a reused connection
-// died after the request was sent, and replaying such a write could apply
-// it twice.
-func isConnectError(err error) bool {
-	var opErr *net.OpError
-	if errors.As(err, &opErr) && (opErr.Op == "dial" || opErr.Op == "remote error") {
-		return true
-	}
-	var recordErr *tls.RecordHeaderError
-	if errors.As(err, &recordErr) {
-		return true
-	}
-	var alertErr tls.AlertError
-	if errors.As(err, &alertErr) {
-		return true
-	}
-	var unknownAuthority x509.UnknownAuthorityError
-	if errors.As(err, &unknownAuthority) {
-		return true
-	}
-	var certErr x509.CertificateInvalidError
-	if errors.As(err, &certErr) {
-		return true
-	}
-	var hostnameErr x509.HostnameError
-	return errors.As(err, &hostnameErr)
+	return !gotConn
 }
 
 // joinURL appends a path with an optional raw query to a base URL, keeping a

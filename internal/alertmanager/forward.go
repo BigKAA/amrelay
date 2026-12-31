@@ -36,9 +36,10 @@ var forwardablePrefixes = []string{
 // Alertmanager, appending pathAndQuery (the caller's path with its RAW query
 // string) to each configured base URL under the failover policy of
 // single-request operations: a GET is replayed on the next URL after any
-// failure, a write only when it never reached a server. The caller's
-// headers are irrelevant here - only the target's configured credentials
-// reach Alertmanager.
+// failure, a write only when the transport never handed a connection to it,
+// which means not a single byte of the request was written anywhere. The
+// caller's headers are irrelevant here - only the target's configured
+// credentials reach Alertmanager.
 //
 // On success it returns (result, nil). On a non-2xx answer it returns the
 // result carrying the upstream answer together with an *UpstreamError: for

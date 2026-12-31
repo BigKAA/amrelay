@@ -7,14 +7,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
 	"maps"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -890,47 +888,28 @@ func TestAlertsTLS(t *testing.T) {
 	})
 }
 
-// TestIsConnectErrorClassifiesTLSAlert pins the classification of a TLS
-// alert received during the handshake: the peer rejected the connection
-// before any request was written, so the error is connect-shaped and a
-// write may be replayed on the next URL. crypto/tls reports a received
-// alert as an OpError with the "remote error" operation (the alert type
-// itself is unexported), and a QUIC transport as tls.AlertError; both
-// shapes are pinned here. A bare EOF stays out on purpose: it can also
-// mean a reused connection died after a request was sent.
-func TestIsConnectErrorClassifiesTLSAlert(t *testing.T) {
-	// 40 = handshake_failure, a typical server alert during a rejected
-	// handshake.
-	alert := tls.AlertError(40)
-	if !isConnectError(alert) {
-		t.Errorf("bare %v is not classified as connect-shaped", alert)
+// TestFailOverDecidesByConnection pins the replay decision of
+// single-request operations: a GET is always retried on the next URL after
+// any failure, and a write is retried exactly when the transport never
+// handed a connection to the attempt (the httptrace GotConn hook did not
+// fire), because then not a single byte of the request was written anywhere.
+// Once a connection was handed over the write is never replayed, whatever
+// the error looks like: the error type plays no role in the decision.
+func TestFailOverDecidesByConnection(t *testing.T) {
+	if !failOver(http.MethodGet, false) || !failOver(http.MethodGet, true) {
+		t.Error("a GET must be retried on the next URL after any failure")
 	}
-	wrapped := &url.Error{Op: "Post", URL: "https://am.example:9093/api/v2/silences", Err: alert}
-	if !isConnectError(wrapped) {
-		t.Errorf("wrapped %v is not classified as connect-shaped", wrapped)
+	if !failOver(http.MethodPost, false) {
+		t.Error("a write without a handed-over connection must be retried on the next URL")
 	}
-
-	// The shape the HTTP client really surfaces for a server alert during
-	// the handshake ("remote error" OpError wrapping the alert text).
-	remoteErr := &url.Error{
-		Op:  "Post",
-		URL: "https://am.example:9093/api/v2/silences",
-		Err: &net.OpError{Op: "remote error", Err: errors.New("tls: certificate required")},
+	if !failOver(http.MethodDelete, false) {
+		t.Error("a write without a handed-over connection must be retried on the next URL")
 	}
-	if !isConnectError(remoteErr) {
-		t.Errorf("the remote error OpError shape is not classified as connect-shaped: %v", remoteErr)
+	if failOver(http.MethodPost, true) {
+		t.Error("a POST whose connection was handed over must never be replayed")
 	}
-	// A remote error shape must not swallow non-TLS operations.
-	opShaped := &net.OpError{Op: "read", Err: errors.New("connection reset")}
-	if isConnectError(opShaped) {
-		t.Errorf("%v is not connect-shaped", opShaped)
-	}
-
-	if isConnectError(io.EOF) {
-		t.Error("io.EOF must not be classified as connect-shaped: a reused connection can die after a write")
-	}
-	if isConnectError(io.ErrUnexpectedEOF) {
-		t.Error("io.ErrUnexpectedEOF must not be classified as connect-shaped: a reused connection can die after a write")
+	if failOver(http.MethodDelete, true) {
+		t.Error("a DELETE whose connection was handed over must never be replayed")
 	}
 }
 
