@@ -62,6 +62,20 @@ type Hooks struct {
 	Connected func()
 }
 
+// Info is the static description of a coordinator, served by the status
+// endpoints (FR-O4). The readiness is deliberately not part of it: it
+// changes at runtime and is read separately through Ready.
+type Info struct {
+	// Type is the coordination type: none, static or k8s.
+	Type string
+	// Identity is the resolved holder identity of this replica. It comes
+	// from the configuration or, in k8s mode, from the OS hostname.
+	Identity string
+	// Namespace is the Lease namespace of the k8s type; empty for none and
+	// static, which have no namespace.
+	Namespace string
+}
+
 // Coordinator decides target ownership for one replica and reports the
 // transitions through the hooks.
 type Coordinator interface {
@@ -72,6 +86,10 @@ type Coordinator interface {
 	// none and static that is always true; the k8s coordinator reports
 	// false until the Kubernetes API answered (FR-O2).
 	Ready() bool
+	// Describe returns the static description of this coordinator for the
+	// status endpoints: the type, the resolved identity and, for k8s, the
+	// Lease namespace. It is safe to call from any goroutine.
+	Describe() Info
 	// Run blocks until ctx is done. It fires the Connected and Acquired
 	// hooks first; a context that is already cancelled skips them, because
 	// the process is stopping and the poller must not start sessions it
@@ -212,6 +230,12 @@ func (c *fixedCoordinator) Owns(target string) bool { return c.owned[target] }
 // Ready is true from construction: none and static have no channel to
 // establish.
 func (c *fixedCoordinator) Ready() bool { return true }
+
+// Describe reports the type and the identity resolved at construction; none
+// and static have no namespace.
+func (c *fixedCoordinator) Describe() Info {
+	return Info{Type: c.coordType, Identity: c.identity}
+}
 
 // Run reports the channel as established, hands every owned target to
 // Acquired in configuration order and blocks until ctx is done. Lost is

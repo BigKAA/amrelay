@@ -273,6 +273,12 @@ func (c *k8sCoordinator) Owns(target string) bool {
 // Run flips it, and the electors start only afterwards (FR-O2).
 func (c *k8sCoordinator) Ready() bool { return c.connected.Load() }
 
+// Describe reports the k8s type with the identity and the Lease namespace
+// resolved at construction.
+func (c *k8sCoordinator) Describe() Info {
+	return Info{Type: TypeK8s, Identity: c.identity, Namespace: c.namespace}
+}
+
 // Run establishes the channel first, then runs one elector loop per target
 // and blocks until every elector has returned. A context that is already
 // cancelled skips the channel entirely: the process is stopping and the
