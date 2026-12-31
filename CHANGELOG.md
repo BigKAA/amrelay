@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.1.0] - 2026-12-31
+
 ### Added
 
 - Configuration assembled from a YAML file, `AMRELAY_*` environment variables and
@@ -379,3 +383,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at 500 runes with control characters stripped (both through the Silence
   API and the facade, on failed operations too), and the echoed duration of
   an invalid-duration create answer is capped at 100 runes
+
+[unreleased]: https://github.com/BigKAA/amrelay/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/BigKAA/amrelay/releases/tag/v0.1.0
