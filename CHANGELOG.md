@@ -174,6 +174,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Example Keep workflow `examples/keep/workflow-silence.yaml` with a README:
   a manual trigger that silences the source alert of a Keep alert through
   amrelay
+- A Helm chart `charts/amrelay` deploying amrelay with a Service exposing
+  both listeners, Lease-scoped RBAC for `coordination.type: k8s`, secret
+  mounting through the `_FILE` pattern and an optional Ingress or Gateway
+  API HTTPRoute for the API
+- A docker compose quick start `deploy/compose`: a single-replica fork-mode
+  stand with a demo Alertmanager and an alert feed
+- `ARCHITECTURE.md` with mermaid diagrams of the components, the poll
+  cycle, the alert state machine, the ownership session, the facade
+  credential paths and the deployment views, and complete commented
+  configuration examples in `examples/config`
 - Replica coordination of the poll targets (`coordination.type`, applies to
   both relay modes): `none` - the replica runs alone and owns every target;
   `static` - the targets are partitioned across a fixed number of replicas
