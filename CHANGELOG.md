@@ -106,8 +106,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a warning at startup, and `keep.reconcile_enabled` switches the step
   off. A failed attempt (Keep unreachable, a 4xx or 5xx answer, a query over
   its 60 s budget) is retried after one minute
-- Metric `amrelay_reconcile_total{target,result}` with the results `ok`,
-  `skipped` and `error`
+- Metric `amrelay_reconcile_total{target,result}` counts the completed
+  attempts of enabled targets only: `ok` - the step ran, including an
+  attempt that found nothing to resolve (an empty Keep answer resolves
+  nothing and is not a skip), `skipped` - the FR-R2 guard stepped back
+  (Alertmanager reports alerts, Keep reports active alerts, and none of
+  them match the tracked fingerprints), `error` - the Keep query failed. A
+  target without `keep.provider_id` (or with reconciliation switched off)
+  never runs the step, produces no samples and reports `enabled: false`
+  with the reason in the reconciliation status instead
 - The Keep client reads the alerts of a provider: `POST /alerts/query` with
   a CEL filter, pages of 1000 in fingerprint order, a 64 MiB cap per answer
   and one 60 s budget for the whole paged query
