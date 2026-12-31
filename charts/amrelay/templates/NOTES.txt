@@ -1,0 +1,37 @@
+amrelay {{ .Chart.AppVersion }} has been deployed as {{ include "amrelay.fullname" . }} in namespace {{ .Release.Namespace }}.
+
+  Replicas: {{ .Values.replicaCount }}
+  Image: {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
+  Configuration:
+{{- if .Values.config.existingConfigMap }}
+    the external ConfigMap {{ .Values.config.existingConfigMap }} (config.yaml key)
+{{- else }}
+    a ConfigMap {{ include "amrelay.fullname" . }} rendered from config.inline
+{{- end }}
+{{- if .Values.secrets.existingSecret }}
+  Secrets: the Secret {{ .Values.secrets.existingSecret }} mounted at /etc/amrelay/secrets
+{{- else }}
+  Secrets: none mounted - reference secret files through the *_file pattern and set secrets.existingSecret when you need them
+{{- end }}
+{{- if eq (include "amrelay.leasesRBAC" .) "true" }}
+  RBAC: Lease Role and RoleBinding rendered (coordination.type: k8s)
+{{- else }}
+  RBAC: no Lease Role rendered (rbac.leaseCoordination={{ .Values.rbac.leaseCoordination }})
+{{- end }}
+
+Upgrades: pass the same values file again (helm upgrade ... -f values.yaml);
+--set alone resets every value you do not repeat, including image.tag.
+
+Reach the WEB UI and telemetry (metrics, probes, status):
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "amrelay.fullname" . }} 8081:8081
+  open http://localhost:8081
+
+Reach the main API (silences, Alertmanager facade):
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "amrelay.fullname" . }} 8080:8080
+
+WARNING: the telemetry server (:8081) has NO authentication by design - it
+serves metrics, probes, status endpoints and the WEB UI. The chart never
+publishes it through Ingress/HTTPRoute; do not expose it beyond the cluster
+through other means either.

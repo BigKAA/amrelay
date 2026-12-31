@@ -1,0 +1,108 @@
+# amrelay in fork mode: relay Alertmanager alerts to Keep AND serve the
+# silence management API and the /am/{target} Alertmanager facade for the
+# fork's Keep provider.
+#
+# Validate this file before use:
+#
+#   amrelay check-config --config fork.yaml
+#
+# The Keep side of this configuration lives in
+# examples/keep/provider-prometheus.yaml (one Prometheus provider per
+# target, pointed at the facade) and examples/keep/workflow-silence.yaml
+# (the workflow that silences through amrelay).
+
+# Required. fork delivers Keep-native DTOs and registers the silence API
+# and the facade on the API server.
+mode: fork
+
+# The centralized Keep. The API key is read from a file (the file value
+# wins over an inline keep.api_key), so the secret never sits in this
+# file.
+keep:
+  url: https://keep.example.com
+  api_key_file: /etc/amrelay/secrets/keep-api-key
+  ca_file: /etc/amrelay/secrets/keep-ca.pem
+  # Reconciliation: at the first successful poll, then every interval,
+  # amrelay resolves alerts that Keep still shows as active while
+  # Alertmanager no longer reports them. Needs keep.provider_id on the
+  # targets (set below); a failed attempt retries after one minute.
+  reconcile_enabled: true
+  reconcile_interval: 10m
+
+# Polling and delivery defaults (values shown are the defaults).
+poll_interval: 30s
+resolve_after: 2
+queue_size: 10000
+
+# Labels added to every relayed event. The relayed fingerprint is
+# recomputed over the target name and the final label set; keep
+# deduplicates alerts by it.
+labels:
+  environment: production
+  relayed_by: amrelay
+
+# The API server (:8080) serves the silence API and the facade, both
+# behind this authentication. The fork's Prometheus provider authenticates
+# with basic auth only (amrelay warns at startup when api.auth.type is
+# bearer, and when client_ca_file requires client certificates the
+# provider cannot present), so the users below cover it and the
+# operators. Passwords come from files; keep them at least 8 characters.
+api:
+  listen: :8080
+  auth:
+    type: basic
+    users:
+      - username: keep-provider   # the fork's Prometheus provider
+        password_file: /etc/amrelay/secrets/api-keep-provider-password
+      - username: ops             # people and automation
+        password_file: /etc/amrelay/secrets/api-ops-password
+  # TLS can terminate on amrelay itself (cert_file and key_file must be
+  # set together). client_ca_file enables mTLS - the fork's provider
+  # presents no client certificate, so avoid it in fork mode:
+  # tls:
+  #   cert_file: /etc/amrelay/tls/amrelay.crt
+  #   key_file: /etc/amrelay/tls/amrelay.key
+
+targets:
+  # Required in fork mode: every target needs its own keep.provider_id.
+  # It must be unique across targets while reconciliation is enabled.
+  - name: billing
+    url: http://alertmanager.billing.example.com:9093
+    bearer_token_file: /etc/amrelay/secrets/am-billing-token
+    labels:
+      team: payments
+    keep:
+      provider_id: amrelay-billing
+
+  # An HA cluster target with basic auth and a private CA.
+  - name: network
+    urls:
+      - https://alertmanager-1.edge.example.com:9093
+      - https://alertmanager-2.edge.example.com:9093
+    username: amrelay
+    password_file: /etc/amrelay/secrets/am-edge-password
+    ca_file: /etc/amrelay/secrets/am-edge-ca.pem
+    labels:
+      team: network
+    keep:
+      provider_id: amrelay-network
+      # provider_name is meaningful on the classic endpoint only; fork
+      # ignores it.
+
+# Replica coordination. With several replicas sharing these targets, let
+# them elect one owner per target through Kubernetes Leases (the Helm
+# chart renders the RBAC and sets the identity to the pod name):
+coordination:
+  type: none
+  # type: k8s
+  # lease_duration: 30s   # renewals every 10 s, loss after 20 s
+  # namespace: amrelay    # default: the pod's service account namespace
+  # identity: amrelay-0   # default: the OS hostname (the pod name)
+
+# Without Kubernetes, shard by target name instead - one release per
+# shard, each with its own values (a replica owns a target when
+# uint64(sha256(name)[0:8]) % shard_count == shard_index):
+# coordination:
+#   type: static
+#   shard_count: 2
+#   shard_index: 0        # the other release runs shard_index: 1

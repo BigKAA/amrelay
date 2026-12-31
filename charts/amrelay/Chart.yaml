@@ -1,0 +1,18 @@
+apiVersion: v2
+name: amrelay
+description: Alert relay between Prometheus Alertmanager instances and a centralized Keep (keephq). Polls every configured Alertmanager, delivers alert events to Keep, and manages Alertmanager silences through a single controlled entry point (fork mode).
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"
+home: https://github.com/BigKAA/amrelay
+keywords:
+  - alertmanager
+  - keep
+  - alerts
+  - monitoring
+  - relay
+annotations:
+  category: Infrastructure
+maintainers:
+  - name: BigKAA

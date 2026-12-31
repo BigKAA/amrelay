@@ -1,0 +1,10 @@
+# Patterns to ignore when building this chart package.
+# See https://helm.sh/docs/helm/#helm-package
+.DS_Store
+.git/
+.gitignore
+*.swp
+*.tmp
+*~
+README.md
+test.sh

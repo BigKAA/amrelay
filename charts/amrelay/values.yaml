@@ -1,0 +1,275 @@
+# Default values for the amrelay chart.
+#
+# HOW THE CONFIGURATION REACHES THE POD
+#
+# amrelay loads its configuration from /etc/amrelay/config.yaml. The chart
+# builds that file in one of two ways:
+#
+#   1. config.inline - an object rendered by this chart into a ConfigMap
+#      (default; keys are the YAML keys of amrelay's configuration);
+#   2. config.existingConfigMap - the name of a ConfigMap that you create
+#      and manage yourself, carrying a config.yaml key (when set,
+#      config.inline is ignored and the chart renders no ConfigMap).
+#
+# A third, additive channel is extraEnv: AMRELAY_* environment variables,
+# which amrelay applies AFTER the YAML file (they win over config.inline).
+#
+# SECRETS
+#
+# The ConfigMap is NOT the place for secrets - anyone with read access to
+# the namespace can read it. Keep every secret out of config.inline and use
+# the *_file pattern instead: keep.api_key_file, targets[].password_file,
+# targets[].bearer_token_file, api.auth.tokens_file and
+# api.auth.users[].password_file point at files under /etc/amrelay/secrets,
+# which the chart mounts read-only from the Secret named by
+# secrets.existingSecret (each Secret key becomes one file, e.g.
+# keep-api-key, am-billing-password).
+
+# Number of amrelay replicas. With coordination.type: k8s the replicas share
+# the configured targets through Leases, so exactly one replica polls each
+# target. With coordination.type: none keep replicaCount at 1 (several
+# replicas would poll every target). coordination.type: static needs one
+# release per shard (each with its own shard_index), not a multi-replica
+# deployment.
+replicaCount: 1
+
+# How many old ReplicaSets to keep for rollbacks.
+revisionHistoryLimit: 10
+
+image:
+  # Release images live in Yandex Container Registry only.
+  repository: cr.cloud.yandex.net/crpklna5l8v5m7c0ipst/amrelay
+  # Image tag; empty means the Chart appVersion ("0.1.0"). Release image
+  # tags carry the version without the "v" prefix (the git tag is vX.Y.Z,
+  # the image tag is X.Y.Z) - see GIT-WORKFLOW.md.
+  tag: ""
+  # IfNotPresent is right for immutable version tags.
+  pullPolicy: IfNotPresent
+
+# Credentials for a private registry, e.g.
+# - name: regcred
+imagePullSecrets: []
+
+# Override the resource names (release-name-amrelay by default).
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  # Create the ServiceAccount the pods run as.
+  create: true
+  # Empty means the chart name (release-name-amrelay).
+  name: ""
+  annotations: {}
+  # MUST stay true for coordination.type: k8s - the in-cluster client uses
+  # the mounted service account token to talk to the API server. Set it to
+  # false only when you are sure the coordination type is none or static.
+  automountServiceAccountToken: true
+
+rbac:
+  # Master switch: false disables BOTH the Role and the RoleBinding below.
+  # Without them coordination.type: k8s cannot create or renew its Leases
+  # (the coordinator logs the denials and never grants a target).
+  create: true
+  # When to render the Lease Role rules:
+  #   auto - when the effective coordination type is k8s, read from
+  #          config.inline.coordination.type (with an existing ConfigMap the
+  #          chart cannot see the configuration, so auto renders nothing);
+  #   on   - always render the Lease Role rules;
+  #   off  - never render them.
+  # Note: YAML parses bare on/off as booleans; the chart accepts both the
+  # strings and the booleans.
+  leaseCoordination: auto
+  # Target names for the scoped resourceNames when the configuration is
+  # external (config.existingConfigMap): one Lease per target, named
+  # amrelay-<first 16 hex characters of sha256(target)>; the chart computes
+  # the names from this list. Without this list the names come from
+  # config.inline.targets[].name - but only while the inline configuration
+  # is the one in effect; with an external ConfigMap this list is required.
+  # Enabling the rules with no known names is a chart error.
+  leaseTargetNames: []
+
+config:
+  # The amrelay configuration, rendered verbatim into a ConfigMap as
+  # config.yaml. REMEMBER: no secrets here - use the *_file pattern with a
+  # Secret (see secrets.existingSecret).
+  #
+  # The default is a minimal WORKING example (the chart refuses to render a
+  # release with no configuration source) that you are expected to replace:
+  # point the target at your real Alertmanagers. At least one target is
+  # required - amrelay refuses to start without targets.
+  inline:
+    mode: classic
+    targets:
+      - name: demo
+        url: http://alertmanager.monitoring.svc.cluster.local:9093
+  # Name of an operator-managed ConfigMap with a config.yaml key. When set,
+  # config.inline is ignored and no ConfigMap is rendered. Because the chart
+  # cannot read your configuration then, set rbac.leaseTargetNames when you
+  # use coordination.type: k8s with rbac.leaseCoordination: on.
+  existingConfigMap: ""
+
+secrets:
+  # Name of an existing Secret mounted read-only at /etc/amrelay/secrets.
+  # Its keys are the secret files the configuration references through the
+  # *_file pattern (e.g. keep-api-key for keep.api_key_file). Leave empty
+  # when the configuration references no secret files.
+  existingSecret: ""
+  # Optional subset/renaming of the mounted keys (volume `items`), e.g.
+  # - key: keep-api-key
+  #   path: keep-api-key
+  items: []
+
+# Extra AMRELAY_* environment variables (they take precedence over the YAML
+# configuration), e.g.
+# - name: AMRELAY_LOG_LEVEL
+#   value: debug
+extraEnv: []
+
+service:
+  # The Service fronts both listeners of every replica: any replica can
+  # serve any request (the silence API and the Alertmanager facade work
+  # from a fresh fetch on replicas that do not own a target).
+  type: ClusterIP
+  ports:
+    # The main API (silence management, Alertmanager facade).
+    api: 8080
+    # Telemetry: metrics, probes, status endpoints and the WEB UI. NEVER
+    # publish it unauthenticated beyond the cluster - see the note at
+    # ingress/httpRoute.
+    telemetry: 8081
+  annotations: {}
+  labels: {}
+
+ingress:
+  # Publish the API through an Ingress. The chart routes ONLY the api port:
+  # the telemetry port is unauthenticated by design and must not be exposed
+  # this way. Enabling Ingress and HTTPRoute for the same host at the same
+  # time is allowed (e.g. during a Gateway migration) - both render
+  # independently, so avoid pointing them at conflicting upstreams.
+  enabled: false
+  # Ingress class of the controller that serves the route; empty means the
+  # cluster default IngressClass.
+  className: ""
+  annotations: {}
+  hosts:
+    - host: amrelay.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  # - secretName: amrelay-tls
+  #   hosts:
+  #     - amrelay.example.com
+
+httpRoute:
+  # Publish the API through a Gateway API HTTPRoute (networking.k8s.io/v1,
+  # Gateway API v1.0+ CRDs must be installed in the cluster). As with the
+  # Ingress, ONLY the api port is routed - never the unauthenticated
+  # telemetry port.
+  enabled: false
+  # Gateway(s) to attach the route to.
+  parentRefs:
+    - name: gateway
+      namespace: gateway-system
+  hostnames:
+    - amrelay.example.com
+  # Optional request matches; empty matches every request.
+  matches: []
+
+probes:
+  # Both probes hit the telemetry server (:8081). Readiness (/readyz) also
+  # gates the startup of coordination.type: k8s on the first successful
+  # Kubernetes API call; liveness uses /healthz.
+  liveness:
+    path: /healthz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 6
+    successThreshold: 1
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 6
+    successThreshold: 1
+
+# Grace period for a graceful stop: amrelay stops the pollers, drains the
+# dispatcher and releases its Leases within shutdown_timeout (15 s by
+# default in the configuration), well inside this budget.
+terminationGracePeriodSeconds: 30
+
+strategy:
+  # CAVEAT: with podAntiAffinity: required on a cluster whose node count
+  # equals replicaCount, a RollingUpdate DEADLOCKS (the new pod cannot
+  # schedule before the old one is replaced, and the old one waits for the
+  # new one to become ready) - seen on a lab cluster. Use
+  # strategy: Recreate in that setup, or preferred anti-affinity, or more
+  # nodes.
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 1
+    maxUnavailable: 0
+
+# Spread the replicas across nodes. preferred spreads them best-effort;
+# required makes a replica unschedulable when a node already runs one (see
+# the strategy caveat above); disabled renders no anti-affinity rule.
+podAntiAffinity: preferred
+# Topology key the rule spreads on.
+podAntiAffinityTopKey: kubernetes.io/hostname
+
+podDisruptionBudget:
+  # Limit voluntary disruptions of the deployment (kubectl drain).
+  enabled: false
+  minAvailable: 1
+  # Set exactly one of minAvailable / maxUnavailable.
+  maxUnavailable: null
+
+podAnnotations: {}
+podLabels: {}
+
+# Pod-level security context. 65532:65532 is the numeric uid/gid of the
+# distroless "nonroot" user the image is built to run as.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+# Container-level hardening: the image is a distroless static binary and
+# needs no writable root filesystem and no capabilities.
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+# The specification budget for the whole process.
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+
+# Extra volumes / mounts appended to the pod, e.g. a CA bundle for the Keep
+# connection or target TLS:
+# extraVolumes:
+#   - name: ca-bundle
+#     configMap:
+#       name: amrelay-ca
+# extraVolumeMounts:
+#   - name: ca-bundle
+#     mountPath: /etc/amrelay/ca
+#     readOnly: true
+extraVolumes: []
+extraVolumeMounts: []

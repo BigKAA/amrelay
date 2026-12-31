@@ -1,0 +1,28 @@
+{{- if .Values.httpRoute.enabled }}
+# Gateway API HTTPRoute (v1, Gateway API v1.0+ CRDs required). Publishes
+# ONLY the api port (8080). The telemetry port is unauthenticated by design
+# and must not be routed through an HTTPRoute.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "amrelay.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "amrelay.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    {{- toYaml .Values.httpRoute.parentRefs | nindent 4 }}
+  {{- with .Values.httpRoute.hostnames }}
+  hostnames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - backendRefs:
+        - name: {{ include "amrelay.fullname" . }}
+          # The api port only - never telemetry.
+          port: {{ .Values.service.ports.api }}
+      {{- with .Values.httpRoute.matches }}
+      matches:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

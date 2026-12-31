@@ -1,0 +1,92 @@
+# amrelay in classic mode: relay Alertmanager alerts to Keep.
+#
+# Validate this file before use:
+#
+#   amrelay check-config --config classic.yaml
+#
+# On success it prints the effective configuration with every secret
+# replaced by <redacted> (the *_file paths stay visible); on failure it
+# lists every problem it found.
+#
+# Classic mode only relays: the silence API and the /am/{target}
+# Alertmanager facade do not exist in this mode and answer 404. There is
+# nothing to switch off - the mode itself disables both. Silencing
+# through amrelay needs mode: fork (see fork.yaml next to this file).
+
+# Required. classic delivers Alertmanager webhook messages to Keep; fork
+# additionally serves the silence API and the facade.
+mode: classic
+
+# The centralized Keep. The API key is required; here it is read from a
+# file (the file value wins over an inline keep.api_key), so the secret
+# never sits in this file. Keep every secret at least 8 characters long
+# and never put one into a URL - URLs are shown unredacted on the
+# telemetry server.
+keep:
+  url: https://keep.example.com
+  api_key_file: /etc/amrelay/secrets/keep-api-key
+  # TLS to Keep: pin the private CA instead of disabling verification.
+  # insecure_skip_verify: true would turn certificate checking off.
+  ca_file: /etc/amrelay/secrets/keep-ca.pem
+  # Reconciliation (defaults shown): at the first successful poll, then
+  # every interval, amrelay resolves alerts that Keep still shows as
+  # active while Alertmanager no longer reports them. Needs
+  # keep.provider_id on the targets (set below).
+  reconcile_enabled: true
+  reconcile_interval: 10m
+
+# Polling and delivery defaults (values shown are the defaults).
+poll_interval: 30s        # per target overridable
+resolve_after: 2          # resolved polls before an alert is sent as resolved
+refresh_interval: 0       # periodic re-send of the current state, 0 = off
+queue_size: 10000         # events per target, about 1 KiB each
+shutdown_timeout: 15s     # graceful stop budget
+
+# Labels added to every relayed event of every target. A target's own
+# labels win on a name collision.
+labels:
+  environment: production
+  relayed_by: amrelay
+
+# One replica owns every target. Several replicas sharing the targets
+# need coordination.type: static or k8s (see fork.yaml for variants).
+coordination:
+  type: none
+
+targets:
+  # A single Alertmanager over plain http, basic auth with the password
+  # read from a file.
+  - name: core
+    url: http://alertmanager.core.example.com:9093
+    username: amrelay
+    password_file: /etc/amrelay/secrets/am-core-password
+    labels:
+      team: platform
+    # provider_id tags the events and enables reconciliation for this
+    # target; provider_name is also accepted by the classic endpoint.
+    keep:
+      provider_id: amrelay-core
+    # override (the default) replaces an alert's own value of a
+    # configured label with the configured one.
+    label_conflict: override
+
+  # An Alertmanager HA cluster: both URLs are polled in parallel and the
+  # answers merge into one union. A target may use basic auth or a bearer
+  # token, never both; this one uses a bearer token read from a file and
+  # https with a private CA.
+  - name: edge
+    urls:
+      - https://alertmanager-1.edge.example.com:9093
+      - https://alertmanager-2.edge.example.com:9093
+    bearer_token_file: /etc/amrelay/secrets/am-edge-token
+    ca_file: /etc/amrelay/secrets/am-edge-ca.pem
+    timeout: 10s
+    labels:
+      team: network
+      # This target value wins over the global environment label.
+      environment: production
+    # keep preserves the Alertmanager value of a label the alert already
+    # carries; only alerts without it get the configured value.
+    label_conflict: keep
+    keep:
+      provider_id: amrelay-edge
