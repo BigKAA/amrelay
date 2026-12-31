@@ -448,15 +448,48 @@ func leaseName(target string) string {
 // Error, W -> Warn, everything else -> Debug: amrelay reports the elector's
 // transitions itself at Info/Warn, so klog's own lines are background
 // detail), and every record carries component=klog.
+//
+// Identical messages are rate-limited: client-go logs a persistent failure
+// (lost RBAC, endless conflicts) at klog Error every retry period, and an
+// unmapped stream of Error records would flood the structured log. The
+// first record of a message text logs at its mapped level, every repeat
+// within one minute logs at Debug with a repeats counter. The table of
+// known messages is bounded: when more distinct texts than klogSeenMax pile
+// up, the table is dropped and starts over, trading the dedup memory for
+// re-admitting old messages at full level.
 type klogWriter struct {
 	logger *slog.Logger
+
+	seenMu sync.Mutex
+	seen   map[string]klogSeen // message texts already logged, keyed by level and text
 }
+
+// klogSeen remembers one rate-limited message: when its window started and
+// how many repeats arrived in it.
+type klogSeen struct {
+	window time.Time
+	count  int
+}
+
+const (
+	// klogSeenMax bounds the rate-limit table; client-go's message texts are
+	// few and stable, so the bound is only a guard against a pathological
+	// source of distinct errors.
+	klogSeenMax = 256
+	// klogRepeatWindow is how long repeats of one message stay at Debug
+	// before the message logs at its mapped level again.
+	klogRepeatWindow = time.Minute
+)
 
 // Write implements io.Writer for klog's output. It never fails: a broken
 // bridge must not take client-go's logging down with it.
-func (w klogWriter) Write(p []byte) (int, error) {
+func (w *klogWriter) Write(p []byte) (int, error) {
 	line := strings.TrimSuffix(string(p), "\n")
 	level, message, _ := parseKlogRecord(line)
+	if count, repeat := w.repeated(level, message); repeat {
+		w.logger.Debug(message, "component", "klog", "repeats", count)
+		return len(p), nil
+	}
 	switch level {
 	case 'E':
 		w.logger.Error(message, "component", "klog")
@@ -466,6 +499,35 @@ func (w klogWriter) Write(p []byte) (int, error) {
 		w.logger.Debug(message, "component", "klog")
 	}
 	return len(p), nil
+}
+
+// repeated reports whether the record repeats a message that already logged
+// at its mapped level within the window, together with the repeat count to
+// attach. The level is part of the key: the same text at a different
+// severity is a different record for the operator. A message whose window
+// expired logs at its mapped level again and opens a new window.
+func (w *klogWriter) repeated(level byte, message string) (int, bool) {
+	w.seenMu.Lock()
+	defer w.seenMu.Unlock()
+	key := string(level) + "\x00" + message
+	now := time.Now()
+	if seen, ok := w.seen[key]; ok && now.Sub(seen.window) < klogRepeatWindow {
+		seen.count++
+		w.seen[key] = seen
+		return seen.count, true
+	}
+	if w.seen == nil {
+		w.seen = make(map[string]klogSeen, klogSeenMax)
+	} else if len(w.seen) >= klogSeenMax {
+		// A source of more distinct messages than the bound would grow the
+		// table forever: drop it and start over.
+		w.seen = make(map[string]klogSeen, klogSeenMax)
+	}
+	// The first record logs at the mapped level; count starts at zero so the
+	// attribute on the repeats reads how many repeats arrived, not which
+	// occurrence this is.
+	w.seen[key] = klogSeen{window: now}
+	return 0, false
 }
 
 // parseKlogRecord splits one klog text record into its severity and its
@@ -501,5 +563,5 @@ func installKlogBridge(logger *slog.Logger) {
 	_ = klogFlags.Set("one_output", "true")
 	_ = klogFlags.Set("stderrthreshold", "FATAL")
 	klog.LogToStderr(false)
-	klog.SetOutput(klogWriter{logger: logger})
+	klog.SetOutput(&klogWriter{logger: logger})
 }
