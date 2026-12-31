@@ -162,11 +162,26 @@ func TestOnAcquiredRunsBeforeFirstPoll(t *testing.T) {
 	p.Acquired("billing")
 	waitStatus(t, p, "billing", func(s Status) bool { return s.Owned })
 
+	// The owned snapshot is published BEFORE OnAcquired runs, so Owned
+	// alone does not prove the hook has appended its entry yet; wait for
+	// the poll's round trip, which is the happens-before the assertion
+	// needs.
+	waitOrder := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(order)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(waitOrder) {
+			t.Fatalf("order log has %d entries, want the acquired entry and the poll", n)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
-	if len(order) < 2 {
-		t.Fatalf("order log = %v, want the acquired entry before the poll", order)
-	}
 	if order[0] != "acquired:billing" {
 		t.Fatalf("order log = %v, want acquired:billing first", order)
 	}
