@@ -22,7 +22,10 @@
 //
 // Concurrency: the same lock-free shape as the silence API - the poller
 // hands out clients that are safe for concurrent use, and the handler owns
-// nothing mutable.
+// nothing mutable. The number of concurrent upstream forwards is bounded
+// (maxConcurrentForwards): every answer is buffered whole, so an
+// unbounded forward width could multiply that memory without a ceiling; an
+// over-limit request answers 503 immediately and is not audited.
 package facade
 
 import (
@@ -61,13 +64,22 @@ const (
 
 // Error texts of the facade's own answers, in Alertmanager's plain shape.
 const (
-	errorUnknownTarget = "unknown target"
-	errorNotFound      = "not found"
-	errorInvalidID     = "invalid silence id"
-	errorTooLarge      = "request body too large"
-	errorUnreachable   = "alertmanager unreachable"
-	errorMethod        = "method not allowed"
+	errorUnknownTarget     = "unknown target"
+	errorNotFound          = "not found"
+	errorInvalidID         = "invalid silence id"
+	errorTooLarge          = "request body too large"
+	errorUnreachable       = "alertmanager unreachable"
+	errorMethod            = "method not allowed"
+	errorTooManyConcurrent = "too many concurrent requests"
 )
+
+// maxConcurrentForwards bounds how many requests one facade handler
+// forwards at the same time. Every answer is buffered whole - the upstream
+// body cap alone allows 32 MiB per answer - so an unbounded number of
+// concurrent forwards could multiply that memory without a ceiling; the
+// constant keeps the worst case proportional to one fixed number while
+// leaving the fork's provider ample parallel load.
+const maxConcurrentForwards = 32
 
 // targetNamePattern mirrors the config validation of target names. A
 // requested name outside the pattern cannot be a configured target, and it
@@ -92,6 +104,9 @@ type Handler struct {
 	poller  *poller.Poller
 	logger  *slog.Logger
 	metrics *facadeMetrics // nil when the registry is nil
+	// forwardSlots is the bounded semaphore of concurrent upstream
+	// forwards; capacity maxConcurrentForwards.
+	forwardSlots chan struct{}
 }
 
 // Registrar is the route registration surface the handler needs; *server.API
@@ -115,9 +130,10 @@ func New(opts Options) (*Handler, error) {
 		return nil, err
 	}
 	return &Handler{
-		poller:  opts.Poller,
-		logger:  logger,
-		metrics: metrics,
+		poller:       opts.Poller,
+		logger:       logger,
+		metrics:      metrics,
+		forwardSlots: make(chan struct{}, maxConcurrentForwards),
 	}, nil
 }
 
@@ -137,8 +153,8 @@ func (h *Handler) Mount(r Registrar) {
 // from the path.
 type routeFunc func(w http.ResponseWriter, r *http.Request, target string)
 
-// mountRoute wraps one route with the method check, the answer recorder and
-// the access log/metrics bookkeeping.
+// mountRoute wraps one route with the method check, the concurrency bound,
+// the answer recorder and the access log/metrics bookkeeping.
 func (h *Handler) mountRoute(r Registrar, pattern, route string, methods []string, fn routeFunc) {
 	r.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -147,6 +163,17 @@ func (h *Handler) mountRoute(r Registrar, pattern, route string, methods []strin
 
 		if !slices.Contains(methods, r.Method) {
 			h.writeError(rec, http.StatusMethodNotAllowed, errorMethod, strings.Join(methods, ", "))
+			return
+		}
+		// Bounded concurrency: the process forwards at most
+		// maxConcurrentForwards requests at once. An over-limit request is
+		// answered immediately, counted in the request metric, and audited
+		// by no one - nothing reached Alertmanager.
+		select {
+		case h.forwardSlots <- struct{}{}:
+			defer func() { <-h.forwardSlots }()
+		default:
+			h.writeError(rec, http.StatusServiceUnavailable, errorTooManyConcurrent, "")
 			return
 		}
 		fn(rec, r, r.PathValue("target"))

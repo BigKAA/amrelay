@@ -464,6 +464,107 @@ func TestFacadeConcurrentRequests(t *testing.T) {
 	}
 }
 
+// TestFacadeConcurrentForwardsBounded pins the concurrency bound: of
+// maxConcurrentForwards+1 concurrent requests against a slow upstream,
+// exactly maxConcurrentForwards reach it and one is answered 503 at once;
+// after they finish the next request passes.
+func TestFacadeConcurrentForwardsBounded(t *testing.T) {
+	var mu sync.Mutex
+	inFlight := 0
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inFlight++
+		mu.Unlock()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(upstream.Close)
+	target := config.Target{
+		Name:         "bounded",
+		URLs:         []string{upstream.URL},
+		Timeout:      config.Duration{Duration: 10 * time.Second},
+		PollInterval: config.Duration{Duration: time.Hour},
+	}
+	hs := newHarness(t, target)
+
+	requests := maxConcurrentForwards + 1
+	results := make(chan int, requests)
+	for range requests {
+		go func() {
+			code, _, _ := call(t, hs.url, http.MethodGet, "/am/bounded/api/v2/status", "", nil)
+			results <- code
+		}()
+	}
+
+	// Wait until the upstream is at full width: all slots are held.
+	waitUntil(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return inFlight == maxConcurrentForwards
+	})
+
+	// Exactly one request is answered 503 while the upstream stays
+	// saturated; no other request finishes in that window.
+	saturated := true
+	deadline := time.Now().Add(2 * time.Second)
+	for saturated && time.Now().Before(deadline) {
+		select {
+		case code := <-results:
+			if code != http.StatusServiceUnavailable {
+				t.Fatalf("the over-limit request answered %d, want 503", code)
+			}
+			saturated = false
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if saturated {
+		t.Fatal("no over-limit answer while the upstream was saturated")
+	}
+	select {
+	case code := <-results:
+		t.Fatalf("a second request finished while the upstream was saturated: %d", code)
+	default:
+	}
+
+	// Release: every forwarded request completes, the slots free up, and the
+	// next request passes.
+	close(release)
+	for i := 0; i < requests-1; i++ {
+		if code := <-results; code != http.StatusOK {
+			t.Errorf("forwarded request answered %d, want 200", code)
+		}
+	}
+	if code, _, _ := call(t, hs.url, http.MethodGet, "/am/bounded/api/v2/status", "", nil); code != http.StatusOK {
+		t.Errorf("a request after the burst answered %d, want 200", code)
+	}
+	if series := facadeSeries(t, hs.reg); series["bounded|GET|status|503"] != 1 {
+		t.Errorf("series = %v, want the single 503 counted", series)
+	}
+}
+
+// waitUntil polls cond until it holds or the timeout passes.
+func waitUntil(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("condition never held within the timeout")
+}
+
 // TestFacadeHungUpstreamBoundedByTimeout pins that a target whose
 // Alertmanager never answers is bounded by the target's client timeout: the
 // facade answers 502 well before the handler could hang forever.
