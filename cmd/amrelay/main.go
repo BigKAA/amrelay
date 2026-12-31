@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -36,9 +37,15 @@ import (
 	"github.com/BigKAA/amrelay/internal/state"
 )
 
-// version is overridden at build time with
-// -ldflags "-X main.version=<version>".
-var version = "dev"
+// The build stamps, overridden at build time with
+// -ldflags "-X main.version=... -X main.commit=... -X main.buildDate=...".
+// Unset values stay "unknown", never empty: the version output and the
+// /api/v1/status/buildinfo endpoint must always carry all four fields.
+var (
+	version   = "dev"
+	commit    = "unknown"
+	buildDate = "unknown"
+)
 
 func main() {
 	// The signal channel is registered exactly once, inside dispatch: two
@@ -91,9 +98,14 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "  amrelay version              print the version\n")
 }
 
-// runVersion prints the version line.
+// runVersion prints the build stamps: the version line first, then the
+// commit, the build date and the Go version of the binary - the same four
+// fields /api/v1/status/buildinfo serves.
 func runVersion(w io.Writer) int {
 	_, _ = fmt.Fprintf(w, "amrelay version %s\n", version)
+	_, _ = fmt.Fprintf(w, "commit %s\n", commit)
+	_, _ = fmt.Fprintf(w, "build date %s\n", buildDate)
+	_, _ = fmt.Fprintf(w, "go version %s\n", runtime.Version())
 	return 0
 }
 

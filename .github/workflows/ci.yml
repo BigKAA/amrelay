@@ -71,6 +71,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Compute build stamps
+        id: stamps
+        run: |
+          echo "commit=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -80,3 +86,7 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: false
+          build-args: |
+            VERSION=dev
+            COMMIT=${{ steps.stamps.outputs.commit }}
+            BUILD_DATE=${{ steps.stamps.outputs.build_date }}

@@ -52,8 +52,22 @@ func TestDispatchVersion(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
-	if !strings.Contains(out.String(), "amrelay version") {
-		t.Errorf("version output %q does not contain \"amrelay version\"", out.String())
+	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("version printed %d lines, want 4 (version, commit, build date, go version):\n%s", len(lines), out.String())
+	}
+	if !strings.HasPrefix(lines[0], "amrelay version ") {
+		t.Errorf("first line %q does not start with \"amrelay version \"", lines[0])
+	}
+	// Unset stamps print "unknown", never empty.
+	if !strings.HasPrefix(lines[1], "commit ") || strings.TrimSpace(strings.TrimPrefix(lines[1], "commit ")) == "" {
+		t.Errorf("commit line %q is missing or empty", lines[1])
+	}
+	if !strings.HasPrefix(lines[2], "build date ") || strings.TrimSpace(strings.TrimPrefix(lines[2], "build date ")) == "" {
+		t.Errorf("build date line %q is missing or empty", lines[2])
+	}
+	if !strings.HasPrefix(lines[3], "go version ") || strings.TrimSpace(strings.TrimPrefix(lines[3], "go version ")) == "" {
+		t.Errorf("go version line %q is missing or empty", lines[3])
 	}
 	if errOut.Len() != 0 {
 		t.Errorf("stderr = %q, want empty", errOut.String())
