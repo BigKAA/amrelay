@@ -1,0 +1,46 @@
+# The fork's Prometheus provider in Keep, pointed at the amrelay facade.
+#
+# Create ONE provider like this per amrelay target: alertmanager_url
+# carries that target's own /am/{target} route of the amrelay API server,
+# and the provider pulls active alerts from it with basic auth. The file
+# format follows the provider files of the keep repository (see
+# examples/providers there); import it through your usual provider
+# provisioning path or fill the same fields in the Keep UI.
+#
+# Authentication values that start with {{ and end with }} are rendered
+# from the environment of the Keep process, so the password never sits in
+# this file.
+name: amrelay-billing
+type: prometheus
+authentication:
+  # Required by the provider model, but unused for the alert pull while
+  # alertmanager_url is set: the provider then speaks Alertmanager API v2
+  # to the facade (GET /api/v2/alerts, silences, status).
+  url: https://prometheus.example.com
+  # The amrelay facade route of the billing target. Behind a proxy this is
+  # the public address; inside the cluster it can be the Service address
+  # (http://<service>:8080/am/billing) - any replica can serve the
+  # request, not only the polling owner.
+  alertmanager_url: https://amrelay.example.com/am/billing
+  # Basic auth against api.auth.type: basic of amrelay. The fork's
+  # provider does basic auth only, and the user must exist in the amrelay
+  # configuration (see examples/config/fork.yaml, user keep-provider).
+  alertmanager_username: keep-provider
+  # Rendered from the environment of the Keep process at provider load:
+  # set AMRELAY_FACADE_PASSWORD there to the password of the
+  # keep-provider user.
+  alertmanager_password: "{{ env.AMRELAY_FACADE_PASSWORD }}"
+  # Set false only when the amrelay certificate is self-signed.
+  alertmanager_verify: true
+
+# Duplicate this file per target with a new name and the matching
+# /am/{target} route, for example:
+#
+# name: amrelay-network
+# type: prometheus
+# authentication:
+#   url: https://prometheus.example.com
+#   alertmanager_url: https://amrelay.example.com/am/network
+#   alertmanager_username: keep-provider
+#   alertmanager_password: "{{ env.AMRELAY_FACADE_PASSWORD }}"
+#   alertmanager_verify: true
